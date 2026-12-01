@@ -35,6 +35,76 @@ pub fn icon_button(ui: &mut Ui, p: &Palette, icon: &str, tip: &str) -> Response 
     ui.add(egui::Button::new(RichText::new(icon).size(16.0).color(p.text)).frame(false).min_size(vec2(30.0, 30.0))).on_hover_text(tip)
 }
 
+/// Icons drawn with the painter (the bundled fonts have no trash/close/folder glyphs, so text
+/// symbols render as empty boxes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Trash,
+    Close,
+    Folder,
+    ChevronDown,
+}
+
+pub fn paint_icon(painter: &egui::Painter, icon: Icon, c: egui::Pos2, size: f32, color: Color32) {
+    let s = size / 16.0;
+    let st = Stroke::new(1.5 * s.max(0.9), color);
+    match icon {
+        Icon::Trash => {
+            // lid + handle
+            painter.line_segment([pos2(c.x - 6.0 * s, c.y - 4.5 * s), pos2(c.x + 6.0 * s, c.y - 4.5 * s)], st);
+            painter.line_segment([pos2(c.x - 2.0 * s, c.y - 6.5 * s), pos2(c.x + 2.0 * s, c.y - 6.5 * s)], st);
+            painter.line_segment([pos2(c.x - 2.0 * s, c.y - 6.5 * s), pos2(c.x - 2.0 * s, c.y - 4.5 * s)], st);
+            painter.line_segment([pos2(c.x + 2.0 * s, c.y - 6.5 * s), pos2(c.x + 2.0 * s, c.y - 4.5 * s)], st);
+            // can (slightly tapered) + ribs
+            painter.add(egui::Shape::line(
+                vec![pos2(c.x - 4.8 * s, c.y - 3.0 * s), pos2(c.x - 4.0 * s, c.y + 6.5 * s), pos2(c.x + 4.0 * s, c.y + 6.5 * s), pos2(c.x + 4.8 * s, c.y - 3.0 * s)],
+                st,
+            ));
+            painter.line_segment([pos2(c.x - 1.6 * s, c.y - 1.0 * s), pos2(c.x - 1.4 * s, c.y + 4.5 * s)], st);
+            painter.line_segment([pos2(c.x + 1.6 * s, c.y - 1.0 * s), pos2(c.x + 1.4 * s, c.y + 4.5 * s)], st);
+        }
+        Icon::Close => {
+            let r = 4.5 * s;
+            painter.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], st);
+            painter.line_segment([pos2(c.x - r, c.y + r), pos2(c.x + r, c.y - r)], st);
+        }
+        Icon::Folder => {
+            let body = Rect::from_center_size(c + vec2(0.0, 1.0 * s), vec2(14.0 * s, 10.0 * s));
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    body.left_bottom(),
+                    pos2(body.left(), body.top() - 2.5 * s),
+                    pos2(body.left() + 5.0 * s, body.top() - 2.5 * s),
+                    pos2(body.left() + 6.5 * s, body.top()),
+                    body.right_top(),
+                    body.right_bottom(),
+                ],
+                st,
+            ));
+        }
+        Icon::ChevronDown => {
+            painter.add(egui::Shape::line(vec![pos2(c.x - 3.5 * s, c.y - 1.5 * s), pos2(c.x, c.y + 2.0 * s), pos2(c.x + 3.5 * s, c.y - 1.5 * s)], st));
+        }
+    }
+}
+
+/// Frameless square button showing a painted icon. Highlights on hover; `danger` colours the
+/// icon red on hover (delete actions).
+pub fn painted_icon_button_ex(ui: &mut Ui, p: &Palette, icon: Icon, tip: &str, size: f32, danger: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), if danger { tint(p.err, 34) } else { p.card_hover });
+    }
+    let col = if hovered && danger { p.err } else if hovered { p.text } else { p.muted };
+    paint_icon(ui.painter(), icon, rect.center(), 16.0, col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+pub fn painted_icon_button(ui: &mut Ui, p: &Palette, icon: Icon, tip: &str) -> Response {
+    painted_icon_button_ex(ui, p, icon, tip, 30.0, false)
+}
+
 pub fn search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> Response {
     Frame::new()
         .fill(p.bg)
@@ -45,7 +115,7 @@ pub fn search_field(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> 
             ui.horizontal(|ui| {
                 ui.label(RichText::new("🔍").color(p.muted));
                 let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).frame(false).desired_width(f32::INFINITY));
-                if !text.is_empty() && ui.add(egui::Button::new(RichText::new("✕").color(p.muted)).frame(false)).clicked() {
+                if !text.is_empty() && painted_icon_button_ex(ui, p, Icon::Close, "Clear", 22.0, false).clicked() {
                     text.clear();
                 }
                 r

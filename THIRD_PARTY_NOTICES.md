@@ -73,3 +73,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## LibOrbisPkg (maxton) and ooz (Powzix), GPL-3.0
 
 PFS/PKG structures and the Kraken decoder that the original engine derives from.
+
+## PS5Upload (phantomptr), GPL-3.0-or-later
+
+https://github.com/phantomptr/ps5upload. The launch requirements of a debug package
+(`src/build/launch.rs`) follow its hardware-tested FPKG builder (`engine/crates/ps5upload-fpkg`):
+the debug license entries and DRM type, the launch-safe `param.json` rewrites, the PlayGo
+scenario, the stale-file rules, the `ampr_emu.index` format and the fake-SELF content id. Same
+license family as P5KG.
+
+Its `ps5upload-fpkg` and `ps5upload-pkg` crates (version 13.0.15) are vendored unmodified in
+`vendor/` (only their manifests are made standalone; tests and examples are left out), and FPKG
+conversion builds through them. The full GPL-3.0 text is in `vendor/LICENSE-ps5upload`.

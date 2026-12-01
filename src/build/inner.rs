@@ -428,64 +428,136 @@ pub fn build(files: &[SrcFile], out: &Path, p: &InnerParams) -> Result<InnerResu
     let mut w = std::io::BufWriter::with_capacity(8 << 20, &file);
     let mut disk = 0i64;
     let mut encoded: Vec<EncodedBlock> = Vec::new();
-    const BATCH: usize = 256;
-    for &f in &afid_order {
-        if cancelled(p.ctl) {
-            bail!("Cancelled");
-        }
-        let (len, wbr, src) = (t.files[f].len, t.files[f].whole_block_raw, t.files[f].src);
-        let store_raw = p.stored || wbr;
-        if wbr || (store_raw && disk % BLOCK != 0 && len > BLOCK - disk % BLOCK) {
-            let n = round_up(disk, BLOCK);
-            pad(&mut w, n - disk)?;
-            disk = n;
-        }
-        t.files[f].on_disk = disk;
-        let flog = t.files[f].logical;
-        let reader = files[src].open()?;
-        let mut done = 0i64;
-        let mut total_enc = 0i64;
-        let mut buf = Vec::new();
-        while done < len {
-            let nchunks = (((len - done) as usize).div_ceil(CHUNK)).min(BATCH);
-            let take = ((nchunks * CHUNK) as i64).min(len - done) as usize;
-            buf.resize(take, 0);
-            reader.read_at(done as u64, &mut buf).with_context(|| format!("reading {}", files[src].path))?;
-            let results: Vec<Option<kenc::Encoded>> = buf
-                .par_chunks(CHUNK)
-                .enumerate()
-                .map(|(k, chunk)| {
-                    let last = done + (k * CHUNK + chunk.len()) as i64 >= len;
-                    if store_raw || last { None } else { kenc::encode(chunk, p.effort) }
-                })
-                .collect();
-            for (k, (chunk, r)) in buf.chunks(CHUNK).zip(results).enumerate() {
-                let lg = flog + done + (k * CHUNK) as i64;
-                let phys = disk + total_enc;
-                match r {
-                    Some(e) => {
-                        w.write_all(&e.payload)?;
-                        total_enc += e.payload.len() as i64;
-                        encoded.push(EncodedBlock { logical: lg, raw_len: chunk.len() as i32, stored_len: e.payload.len() as i32, is_stored: false, flags: e.flags, first_chunk_len: e.first_chunk_len, physical: phys });
+    // Three-stage pipeline: a reader thread fills batches (several small files share a batch so
+    // every core gets work), an encoder thread compresses each batch in parallel, and this thread
+    // lays the results out on disk in afid order. All three stages overlap.
+    struct Seg {
+        f: usize,
+        off: i64,
+        len: i64,
+        store_raw: bool,
+        buf: Vec<u8>,
+    }
+    type Batch = Vec<Seg>;
+    const BATCH_BYTES: usize = 256 * CHUNK;
+    let plan: Vec<(usize, i64, usize, bool)> = afid_order.iter().map(|&f| (f, t.files[f].len, t.files[f].src, p.stored || t.files[f].whole_block_raw)).collect();
+    let effort = p.effort;
+    let ctl = p.ctl;
+    std::thread::scope(|scope| -> Result<()> {
+        let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<Result<Batch>>(1);
+        let (enc_tx, enc_rx) = std::sync::mpsc::sync_channel::<Result<(Batch, Vec<Option<kenc::Encoded>>)>>(1);
+        let plan = &plan;
+        scope.spawn(move || {
+            let mut batch: Batch = Vec::new();
+            let mut bytes = 0usize;
+            for &(f, len, src, store_raw) in plan {
+                if cancelled(ctl) {
+                    return;
+                }
+                let reader = match files[src].open() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = raw_tx.send(Err(e));
+                        return;
                     }
-                    None => {
-                        w.write_all(chunk)?;
-                        total_enc += chunk.len() as i64;
-                        encoded.push(EncodedBlock { logical: lg, raw_len: chunk.len() as i32, stored_len: chunk.len() as i32, is_stored: true, flags: 0, first_chunk_len: 0, physical: phys });
+                };
+                let mut done = 0i64;
+                while done < len {
+                    let take = ((len - done) as usize).min(BATCH_BYTES);
+                    let mut buf = vec![0u8; take];
+                    if let Err(e) = reader.read_at(done as u64, &mut buf).with_context(|| format!("reading {}", files[src].path)) {
+                        let _ = raw_tx.send(Err(e));
+                        return;
+                    }
+                    batch.push(Seg { f, off: done, len, store_raw, buf });
+                    bytes += take;
+                    done += take as i64;
+                    if bytes >= BATCH_BYTES {
+                        if raw_tx.send(Ok(std::mem::take(&mut batch))).is_err() {
+                            return;
+                        }
+                        bytes = 0;
                     }
                 }
             }
-            done += take as i64;
-            p.ctl.add(take as u64);
+            if !batch.is_empty() {
+                let _ = raw_tx.send(Ok(batch));
+            }
+        });
+        scope.spawn(move || {
+            for b in raw_rx {
+                let msg = b.map(|batch| {
+                    let jobs: Vec<(usize, usize)> = batch.iter().enumerate().flat_map(|(si, s)| (0..s.buf.len().div_ceil(CHUNK)).map(move |k| (si, k))).collect();
+                    let res: Vec<Option<kenc::Encoded>> = jobs
+                        .par_iter()
+                        .map(|&(si, k)| {
+                            let s = &batch[si];
+                            let chunk = &s.buf[k * CHUNK..((k + 1) * CHUNK).min(s.buf.len())];
+                            let last = s.off + (k * CHUNK + chunk.len()) as i64 >= s.len;
+                            if s.store_raw || last { None } else { kenc::encode(chunk, effort) }
+                        })
+                        .collect();
+                    (batch, res)
+                });
+                if enc_tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut cur_enc = 0i64;
+        for msg in enc_rx {
+            if cancelled(ctl) {
+                bail!("Cancelled");
+            }
+            let (batch, results) = msg?;
+            let mut results = results.into_iter();
+            for seg in &batch {
+                let f = seg.f;
+                let (len, wbr, store_raw) = (seg.len, t.files[f].whole_block_raw, seg.store_raw);
+                if seg.off == 0 {
+                    if wbr || (store_raw && disk % BLOCK != 0 && len > BLOCK - disk % BLOCK) {
+                        let n = round_up(disk, BLOCK);
+                        pad(&mut w, n - disk)?;
+                        disk = n;
+                    }
+                    t.files[f].on_disk = disk;
+                    cur_enc = 0;
+                }
+                let flog = t.files[f].logical;
+                for (k, chunk) in seg.buf.chunks(CHUNK).enumerate() {
+                    let r = results.next().ok_or_else(|| anyhow::anyhow!("internal error: encoder result count mismatch"))?;
+                    let lg = flog + seg.off + (k * CHUNK) as i64;
+                    let phys = disk + cur_enc;
+                    match r {
+                        Some(e) => {
+                            w.write_all(&e.payload)?;
+                            cur_enc += e.payload.len() as i64;
+                            encoded.push(EncodedBlock { logical: lg, raw_len: chunk.len() as i32, stored_len: e.payload.len() as i32, is_stored: false, flags: e.flags, first_chunk_len: e.first_chunk_len, physical: phys });
+                        }
+                        None => {
+                            w.write_all(chunk)?;
+                            cur_enc += chunk.len() as i64;
+                            encoded.push(EncodedBlock { logical: lg, raw_len: chunk.len() as i32, stored_len: chunk.len() as i32, is_stored: true, flags: 0, first_chunk_len: 0, physical: phys });
+                        }
+                    }
+                }
+                ctl.add(seg.buf.len() as u64);
+                if seg.off + seg.buf.len() as i64 >= len {
+                    t.files[f].encoded_len = cur_enc;
+                    disk += cur_enc;
+                    if wbr {
+                        let n = round_up(disk, BLOCK);
+                        pad(&mut w, n - disk)?;
+                        disk = n;
+                    }
+                }
+            }
         }
-        t.files[f].encoded_len = total_enc;
-        disk += total_enc;
-        if wbr {
-            let n = round_up(disk, BLOCK);
-            pad(&mut w, n - disk)?;
-            disk = n;
+        if cancelled(ctl) {
+            bail!("Cancelled");
         }
-    }
+        Ok(())
+    })?;
     let data_end = afid_order.iter().map(|&f| t.files[f].logical + t.files[f].len).max().unwrap_or(0);
     for &f in &empty {
         t.files[f].logical = data_end;

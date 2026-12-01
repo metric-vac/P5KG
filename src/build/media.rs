@@ -58,7 +58,6 @@ pub fn is_publishing_artifact(rel: &str) -> bool {
                 | "sce_sys/imagedigs.dat"
                 | "sce_sys/keystone"
                 | "sce_sys/npbind.dat"
-                | "sce_sys/nptitle.dat"
                 | "sce_sys/ext_info.dat"
                 | "disc_info.dat"
         )
@@ -130,11 +129,6 @@ fn name_map() -> BTreeMap<String, u32> {
         m.insert(format!("trophy/trophy{k:02}.trp"), 5120 + k);
     }
     m
-}
-
-/// ProsperoSceSysMedia.IsOuterCntFile
-pub fn is_outer_cnt_file(rel: &str) -> bool {
-    rel == "param.json" || rel == "pic2.png" || name_map().contains_key(rel)
 }
 
 pub struct MediaEntry {

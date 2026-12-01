@@ -8,6 +8,8 @@ pub mod convert;
 pub mod image;
 pub mod inner;
 pub mod kenc;
+pub mod launch;
+pub mod upkg;
 pub mod media;
 pub mod napsw;
 pub mod outerw;
@@ -80,14 +82,26 @@ pub struct PkgOptions {
     pub passcode: String,
     /// Overrides the content ID from param.json.
     pub content_id: Option<String>,
-    /// 16-byte outer-PFS seed; Some(..) makes the build byte-reproducible.
+    /// 16-byte outer-PFS seed for an encrypted outer image; Some(..) makes it byte-reproducible.
     pub seed: Option<[u8; 16]>,
     pub fake_sign: bool,
+    /// AES-XTS encrypt the outer image with `seed`, as Sony's own debug packages are. Off by
+    /// default: the console authenticates an encrypted outer image against Sony's keys and refuses
+    /// a home-built one at mount time (CE-100096-6). A plaintext image, marked with
+    /// [`PLAINTEXT_MARKER`] in the seed slots, is served by the jailbroken console's PPR read
+    /// path without authentication. This is what PS5Upload builds, and its packages run.
+    pub encrypt_outer: bool,
+    /// Build with our own (ProsperoPkgTool-style) writer instead of PS5Upload's pipeline. Its
+    /// packages do not mount on the console; kept for comparison.
+    pub legacy_writer: bool,
 }
+
+/// What a plaintext package carries in the outer superblock's and container's seed slots.
+pub const PLAINTEXT_MARKER: [u8; 16] = *b"PPRPLAIN-NOAUTH!";
 
 impl Default for PkgOptions {
     fn default() -> Self {
-        PkgOptions { compression: Compression::Balanced, passcode: crate::crypto::DEFAULT_PASSCODE.to_string(), content_id: None, seed: None, fake_sign: true }
+        PkgOptions { compression: Compression::Balanced, passcode: crate::crypto::DEFAULT_PASSCODE.to_string(), content_id: None, seed: None, fake_sign: true, encrypt_outer: false, legacy_writer: false }
     }
 }
 
@@ -104,13 +118,17 @@ impl BuildCtl {
         BuildCtl { ctl, cli_progress, log, cur: Mutex::new(None) }
     }
     pub fn begin(&self, stage: &str, total: u64) {
+        self.log(&format!("{stage}..."));
+        self.restart(stage, total);
+    }
+    /// Reopens the current stage's progress with a new total, without logging it again.
+    pub fn restart(&self, stage: &str, total: u64) {
         self.end();
         if let Some(c) = &self.ctl {
             if let Ok(mut s) = c.stage.lock() {
                 *s = stage.to_string();
             }
         }
-        self.log(&format!("{stage}..."));
         *self.cur.lock().unwrap() = Some(Progress::new(stage, total, self.cli_progress, self.ctl.as_ref()));
     }
     pub fn add(&self, n: u64) {
@@ -125,6 +143,10 @@ impl BuildCtl {
     }
     pub fn log(&self, s: &str) {
         (self.log)(s);
+    }
+    /// The shared cancel flag, when a GUI job drives this build.
+    pub fn cancel_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.ctl.as_ref().map(|c| c.cancel.clone())
     }
     pub fn is_cancelled(&self) -> bool {
         self.ctl.as_ref().map(|c| c.cancel.load(Ordering::Relaxed)).unwrap_or(false)
@@ -154,18 +176,6 @@ impl Drop for Cleanup {
     }
 }
 
-fn content_version_hi(v: Option<&str>) -> u32 {
-    let Some(v) = v else { return 0 };
-    let t = v.split('.').next().unwrap_or("").trim();
-    if t.is_empty() || t.len() > 2 {
-        return 0;
-    }
-    match t.parse::<u8>() {
-        Ok(b) => (((b / 10) << 4 | (b % 10)) as u32) << 24,
-        Err(_) => 0,
-    }
-}
-
 fn random_seed() -> [u8; 16] {
     let mut s = [0u8; 16];
     getrandom::getrandom(&mut s).expect("system RNG");
@@ -182,11 +192,24 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     let mut sce: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut inner_files: Vec<SrcFile> = Vec::new();
+    // The game's old PlayGo files: not packaged again, only read for its languages.
+    let (mut old_scenario, mut old_chunk) = (None, None);
+    let mut left_out = 0usize;
     for f in sorted {
         let rel = f.path.trim_start_matches('/');
-        let publishing = media::is_publishing_artifact(rel);
         let under = rel.len() > 8 && rel[..8].eq_ignore_ascii_case("sce_sys/");
         let sce_rel = if under { &rel[8..] } else { "" };
+        if let Some(why) = launch::excluded(rel) {
+            match sce_rel.to_ascii_lowercase().as_str() {
+                "playgo-scenario.json" => old_scenario = f.read_all().ok(),
+                "playgo-chunk.dat" => old_chunk = f.read_all().ok(),
+                _ => {}
+            }
+            ctl.log(&format!("  Leaving out /{rel} ({why})"));
+            left_out += 1;
+            continue;
+        }
+        let publishing = media::is_publishing_artifact(rel);
         if under {
             let mut d = f.read_all().with_context(|| format!("reading {rel}"))?;
             if media::is_repairable_ucp(sce_rel) {
@@ -194,7 +217,9 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
             }
             sce.insert(sce_rel.to_string(), d);
         }
-        if publishing || (under && media::is_outer_cnt_file(sce_rel)) {
+        // Artwork and sound live only in the CNT; param.json (rewritten below), trophy/UDS data
+        // and the NP files stay in the game image too, where the game and tools read them.
+        if publishing || (under && launch::container_only(sce_rel)) || sce_rel == "param.json" {
             continue;
         }
         if under && media::is_repairable_ucp(sce_rel) {
@@ -203,18 +228,31 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
             inner_files.push(f.clone());
         }
     }
-    let param_json = sce.get("param.json").filter(|d| !d.is_empty()).cloned().ok_or_else(|| {
+    if left_out > 0 {
+        ctl.log(&format!("  Left out {left_out} stale or generated file(s)"));
+    }
+    let src_param = sce.get("param.json").filter(|d| !d.is_empty()).cloned().ok_or_else(|| {
         anyhow!("The source does not contain sce_sys/param.json, which is required to build a package.")
     })?;
     if inner_files.is_empty() {
         bail!("The source does not contain any package files.");
     }
-    let param = media::read_param(&param_json)?;
+    let param = media::read_param(&src_param)?;
     let content_id = opts.content_id.clone().map(|c| c.trim().to_ascii_uppercase()).unwrap_or(param.content_id.clone());
     if content_id.len() != 36 {
         bail!("Content id must be exactly 36 characters.");
     }
     ctl.log(&format!("Content ID {content_id}, compression {}", opts.compression.label()));
+    // param.json as the console needs it to start the game (see `launch`).
+    let unpacked: u64 = inner_files.iter().map(|f| f.len).sum();
+    let fix = launch::launch_param(&src_param, &content_id, unpacked, inner_files.len() as u64 + 1);
+    for c in &fix.changes {
+        ctl.log(&format!("  param.json: {c}"));
+    }
+    let param_json = fix.json;
+    sce.insert("param.json".into(), param_json.clone());
+    inner_files.push(SrcFile::mem("sce_sys/param.json", param_json.clone()));
+    inner_files.sort_by(|a, b| a.path.cmp(&b.path));
 
     // ---- fake-sign raw ELF modules
     if opts.fake_sign {
@@ -246,6 +284,35 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
             }
         }
     }
+    // ---- already fake-signed modules: their NPDRM block names this package's content id
+    // (make_fself's --content-id repair), as in packages that launch.
+    if opts.fake_sign {
+        if let Some(id) = launch::content_id_prefix(&content_id) {
+            for f in inner_files.iter_mut() {
+                if f.len < 0x20 || !launch::is_executable_name(&f.path) {
+                    continue;
+                }
+                let Ok(h) = f.open() else { continue };
+                let mut head = [0u8; 0x10];
+                if h.read_at(0, &mut head).is_err() {
+                    continue;
+                }
+                let Some(n) = launch::fself_header_size(&head, f.len) else { continue };
+                let mut hdr = vec![0u8; n];
+                if h.read_at(0, &mut hdr).is_err() {
+                    continue;
+                }
+                let Some(at) = launch::fself_content_id_at(&hdr, f.len) else { continue };
+                if hdr[at..at + launch::CONTENT_ID_PREFIX] == id {
+                    continue;
+                }
+                let mut d = f.read_all()?;
+                d[at..at + launch::CONTENT_ID_PREFIX].copy_from_slice(&id);
+                ctl.log(&format!("  Set the NPDRM content id of /{}", f.path));
+                *f = SrcFile::mem(&f.path.clone(), d);
+            }
+        }
+    }
     // ---- injected files
     let has = |v: &[SrcFile], p: &str| v.iter().any(|f| f.path == p);
     if !has(&inner_files, "sce_sys/pfs-version.dat") {
@@ -256,6 +323,38 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
     }
     if !has(&inner_files, "sce_sys/about/right.sprx") {
         inner_files.push(SrcFile::mem("sce_sys/about/right.sprx", media::RIGHT_SPRX.to_vec()));
+    }
+    let (ts_sec, ts_nsec) = (1781638585i64, 350000000u32);
+    // Plaintext packages (PS5Upload's, and the SDK kit's plaintext output) leave every PFS
+    // timestamp zero, in both images; encrypted ones carry the build time.
+    let (img_sec, img_nsec) = if opts.encrypt_outer { (ts_sec, ts_nsec) } else { (0, 0) };
+    // A backported title's ampr_emu.index lists every image file with its size, and the AMPR
+    // runtime trusts it: rebuild it from exactly what is packaged (unless the game keeps its
+    // files in LZ4/zstd packs, whose index lists the packed files and must stay as shipped).
+    if let Some(ix) = inner_files.iter().position(|f| f.path.eq_ignore_ascii_case(launch::AMPR_INDEX)) {
+        let mut packed = false;
+        for (name, magic) in launch::PACK_INDEXES {
+            if let Some(f) = inner_files.iter().find(|f| f.path.eq_ignore_ascii_case(name) && f.len >= 8) {
+                let mut m = [0u8; 8];
+                if f.open().and_then(|h| Ok(h.read_at(0, &mut m)?)).is_ok() && &m == magic {
+                    packed = true;
+                }
+            }
+        }
+        if packed {
+            ctl.log(&format!("  Keeping the packed game's {} as shipped", launch::AMPR_INDEX));
+        } else {
+            let listed: Vec<(String, u64)> =
+                inner_files.iter().enumerate().filter(|(i, _)| *i != ix).map(|(_, f)| (f.path.clone(), f.len)).collect();
+            match launch::ampr_index(&listed, ts_sec) {
+                Ok(d) => {
+                    ctl.log(&format!("  Regenerated {} ({} files)", launch::AMPR_INDEX, listed.len()));
+                    let path = inner_files[ix].path.clone();
+                    inner_files[ix] = SrcFile::mem(&path, d);
+                }
+                Err(e) => ctl.log(&format!("  warning: kept the source's {} ({e})", launch::AMPR_INDEX)),
+            }
+        }
     }
     let empty_files = inner_files.iter().filter(|f| f.len == 0).count() as i32;
 
@@ -269,12 +368,11 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
     let _ws_guard = Cleanup(Some(ws.clone()), true);
     let part = out.with_file_name(format!("{}.part", out.file_name().and_then(|s| s.to_str()).unwrap_or("pkg")));
     let mut part_guard = Cleanup(Some(part.clone()), false);
-    let (ts_sec, ts_nsec) = (1781638585i64, 350000000u32);
 
     // ---- stage 1: inner image
     let img_path = ws.join("pfs_image.dat");
     let stored = opts.compression == Compression::Stored;
-    let inner = inner::build(&inner_files, &img_path, &inner::InnerParams { stored, effort: opts.compression.effort(), level: opts.compression.level(), ts_sec, ts_nsec, ctl })?;
+    let inner = inner::build(&inner_files, &img_path, &inner::InnerParams { stored, effort: opts.compression.effort(), level: opts.compression.level(), ts_sec: img_sec, ts_nsec: img_nsec, ctl })?;
     ctl.end();
     ctl.log(&format!(
         "  inner image {} bytes, payload {} -> {} bytes (Kraken {} blocks, stored {})",
@@ -286,16 +384,21 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
 
     // ---- stage 3: outer PFS
     let ekpfs = compute_ekpfs(&content_id, &opts.passcode)?;
-    let seed = opts.seed.unwrap_or_else(random_seed);
-    let (tweak, data) = derive_outer_pfs_xts_keys(&ekpfs, &seed);
-    let xts = AesXts::new(&data, &tweak);
+    let (seed, xts) = if opts.encrypt_outer {
+        let seed = opts.seed.unwrap_or_else(random_seed);
+        let (tweak, data) = derive_outer_pfs_xts_keys(&ekpfs, &seed);
+        (seed, Some(AesXts::new(&data, &tweak)))
+    } else {
+        ctl.log("Outer image: plaintext (PPRPLAIN-NOAUTH), the form the console mounts");
+        (PLAINTEXT_MARKER, None)
+    };
     let pkg = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&part).with_context(|| format!("creating {}", part.display()))?;
     let ndblock_bytes = inner.ndblock * 65536;
     let outer_files = vec![
         outerw::OuterFile { name: "pfs_image.dat", src: SrcFile { path: "pfs_image.dat".into(), len: inner.image_len as u64, src: source::Source::Disk(img_path.clone()) }, size_compressed: Some(ndblock_bytes), signed: false },
         outerw::OuterFile { name: "naps_pkg_layout.dat", src: SrcFile::mem("naps_pkg_layout.dat", naps.bytes.clone()), size_compressed: None, signed: true },
     ];
-    let outer = outerw::build_to_file(&pkg, 65536, &outer_files, &seed, &xts, ts_sec, ts_nsec, ctl)?;
+    let outer = outerw::build_to_file(&pkg, 65536, &outer_files, &seed, xts.as_ref(), img_sec, img_nsec, ctl)?;
     ctl.end();
     if cancelled(ctl) {
         bail!("Cancelled");
@@ -314,10 +417,26 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
     let playgo = si::playgo_single_chunk(&content_id, inner.image_len, fih_cnt_offset);
     entries.push(cnt::Entry::new(cnt::id::PLAYGO_CHUNK_DAT, Some("playgo-chunk.dat"), playgo.clone(), cnt::flags1_for(cnt::id::PLAYGO_CHUNK_DAT), 0));
     for m in media::collect(&sce, param.drm_type.as_deref(), &|s| ctl.log(s)) {
+        // pic1.png / pic2.png stay in the game image only, as in packages that launch.
+        if matches!(m.id, 0x1006 | 0x2040) {
+            continue;
+        }
         if !entries.iter().any(|e| e.id == m.id) {
             entries.push(cnt::Entry { id: m.id, name: m.name, data: m.data, flags1: m.flags1, flags2: m.flags2, data_offset: 0 });
         }
     }
+    // The debug license, generated for this content id (a dump's own belongs to another
+    // console). Without it the console refuses to start the game.
+    for ((id, name, key), data) in [
+        (launch::LICENSE_DAT, launch::license_dat(&content_id)),
+        (launch::LICENSE_INFO, launch::license_info(&content_id)),
+    ] {
+        entries.retain(|e| e.id != id);
+        entries.push(cnt::Entry::new(id, Some(name), data, 0x8000_0000, key << 12));
+    }
+    // One play-mode PlayGo scenario over the whole package, in the game's own languages.
+    let scenario = launch::playgo_scenario(old_scenario.as_deref(), old_chunk.as_deref(), &param_json);
+    entries.push(cnt::Entry::new(launch::PLAYGO_SCENARIO_JSON, Some("playgo-scenario.json"), scenario, cnt::flags1_for(launch::PLAYGO_SCENARIO_JSON), 0));
     let (ht, ficm) = si::playgo_hash_and_ficm(&inner);
     entries.push(cnt::Entry::new(cnt::id::PLAYGO_HASH_TABLE, Some("playgo-hash-table.dat"), ht, cnt::flags1_for(cnt::id::PLAYGO_HASH_TABLE), 0));
     entries.push(cnt::Entry::new(cnt::id::PLAYGO_FICM, Some("playgo-ficm.dat"), ficm, cnt::flags1_for(cnt::id::PLAYGO_FICM), 0));
@@ -331,7 +450,7 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
         nested_digest: &nested_digest,
         nested_size: naps.bytes.len() as i64,
         nested_meta_base_blocks: inner.meta_base_logical / 65536,
-        content_version_hi: content_version_hi(param.content_version.as_deref()),
+        content_version_hi: launch::content_version_word(param.content_version.as_deref()),
         inner_content_inodes: inner.inner_content_inodes as i32,
         app_file_count: inner.app_file_count as i32,
         meta_block_count: meta_blocks,
@@ -347,18 +466,27 @@ pub fn build_fpkg(files: &[SrcFile], out: &Path, opts: &PkgOptions, ctl: &BuildC
     pkg.write_all_at(&cnt_bytes, fih_cnt_offset)?;
     let mount_len = fih_cnt_offset + cnt_bytes.len() as u64;
     pkg.set_len(mount_len)?;
-    let (pkg_digest, crcs) = si::hash_and_chunk_crc(&pkg, mount_len, ctl)?;
-    ctl.end();
     let inner_image_size = u64::from_le_bytes(fih[160..168].try_into().unwrap());
+    let img = File::open(&img_path)?;
+    // The package digest (sequential SHA3) and the per-block inner-image hashes are independent:
+    // compute them at the same time.
+    let ((pkg_digest, crcs), block_hashes) = std::thread::scope(|s| -> Result<_> {
+        let bh = (inner_image_size >= 65536).then(|| s.spawn(|| si::meta18_block_hashes(&inner, &img)));
+        let pd = si::hash_and_chunk_crc(&pkg, mount_len, ctl);
+        let bh = match bh {
+            Some(h) => Some(h.join().map_err(|_| anyhow!("block hashing thread panicked"))??),
+            None => None,
+        };
+        Ok((pd?, bh))
+    })?;
+    ctl.end();
     let m300 = si::meta300(inner_image_size.max(65536));
     let mut content: Vec<(u32, String, i64)> = inner.nodes.iter().filter(|n| !n.is_dir && n.parent >= 0).map(|n| (n.afid, n.full_path.trim_start_matches('/').to_string(), n.size)).collect();
     content.sort_by_key(|c| c.0);
     let content: Vec<(String, i64)> = content.into_iter().map(|c| (c.1, c.2)).collect();
-    let m18 = if inner_image_size >= 65536 {
-        let img = File::open(&img_path)?;
-        Some(si::meta18(&inner, &img, inner_image_size, &content, outer.image_len, &pkg_digest, &outer.superblock)?)
-    } else {
-        None
+    let m18 = match &block_hashes {
+        Some(bh) => Some(si::meta18(&inner, &img, bh, inner_image_size, &content, outer.image_len, &pkg_digest, &outer.superblock)?),
+        None => None,
     };
     let zip = si::write_zip(&si::si_members(&content_id, m18, m300, &playgo, crcs));
     pkg.write_all_at(&zip, mount_len)?;

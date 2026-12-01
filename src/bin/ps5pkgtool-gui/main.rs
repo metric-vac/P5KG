@@ -16,6 +16,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use ps5pkgtool::pkg::PackageKind;
+use work::ItemKind;
 use ps5pkgtool::util::human;
 use theme::Palette;
 use work::{Loaded, Msg, Pick, Task};
@@ -159,14 +160,29 @@ impl App {
         work::spawn_pick(p, self.tx.clone(), ctx.clone(), suggested);
     }
 
-    /// Add dropped/opened files or folders to the library; open the first package.
+    /// Add dropped/opened files or folders to the library; open the first package or game.
+    /// A folder holding an unpacked game (sce_sys/param.json) becomes one library entry; any
+    /// other folder becomes a library folder that is scanned for games.
     pub fn add_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        self.add_paths_as(ctx, paths, false);
+    }
+
+    /// `as_games`: treat every folder as a game folder (the "Game folder" picker).
+    pub fn add_paths_as(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, as_games: bool) {
         let mut first_pkg = None;
         let mut changed = false;
         for p in paths {
             let p = std::fs::canonicalize(&p).unwrap_or(p);
             self.settings.hidden.retain(|h| h != &p);
-            if p.is_dir() {
+            if p.is_dir() && (as_games || work::is_game_dir(&p)) {
+                if first_pkg.is_none() {
+                    first_pkg = Some(p.clone());
+                }
+                if !self.settings.files.contains(&p) && !self.settings.folders.iter().any(|f| p.starts_with(f)) {
+                    self.settings.files.push(p);
+                    changed = true;
+                }
+            } else if p.is_dir() {
                 if !self.settings.folders.contains(&p) {
                     self.settings.folders.push(p);
                     changed = true;
@@ -222,7 +238,7 @@ impl App {
 
     pub fn start_verify(&mut self, ctx: &egui::Context) {
         let Some(cur) = &self.current else { return };
-        let pkg = cur.loaded.pkg.clone();
+        let Some(pkg) = cur.loaded.pkg.clone() else { return };
         let path = cur.loaded.path.clone();
         let (tx, rx) = channel();
         self.verify_rx = Some(rx);
@@ -299,10 +315,8 @@ impl App {
                     widgets::logo(ui, &p);
                     ui.label(RichText::new("P5KG").font(theme::bold(17.0)).color(p.text));
                     ui.add_space(16.0);
-                    if widgets::primary_button(ui, &p, "+  Open package").clicked() {
-                        self.pick(ctx, Pick::OpenPackages, None);
-                    }
-                    if widgets::ghost_button(ui, &p, "🗁  Add folder").clicked() {
+                    views::open_menu(self, ui, ctx);
+                    if widgets::ghost_button(ui, &p, "🗁  Add library folder").on_hover_text("Add a folder; every package, game folder and image in it is listed").clicked() {
                         self.pick(ctx, Pick::AddFolder, None);
                     }
                     if widgets::ghost_button(ui, &p, "⟳  Convert game").clicked() {
@@ -343,7 +357,7 @@ impl App {
                         if widgets::icon_button(ui, &p, "⟳", "Rescan library folders").clicked() {
                             self.rescan(ctx);
                         }
-                        if widgets::icon_button(ui, &p, "🗀", "Library folders").clicked() {
+                        if widgets::painted_icon_button(ui, &p, widgets::Icon::Folder, "Library folders").clicked() {
                             self.show_folders = !self.show_folders;
                         }
                     });
@@ -359,7 +373,7 @@ impl App {
                         ui.label(RichText::new("📦").size(40.0).color(p.muted));
                         ui.add_space(8.0);
                         ui.label(RichText::new(if self.scanning { "Scanning…" } else { "No packages yet" }).font(theme::bold(15.0)).color(p.text));
-                        ui.label(RichText::new("Open a .pkg, add a folder, or drop files here.").color(p.muted));
+                        ui.label(RichText::new("Open a package, game folder or image, add a library folder, or drop them here.").color(p.muted));
                     });
                     return;
                 }
@@ -490,7 +504,7 @@ impl App {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
         painter.rect_filled(rect, 0.0, Color32::from_black_alpha(160));
         painter.rect_stroke(rect.shrink(16.0), CornerRadius::same(16), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-        painter.text(rect.center(), Align2::CENTER_CENTER, "Drop packages or folders to add them", theme::bold(22.0), Color32::WHITE);
+        painter.text(rect.center(), Align2::CENTER_CENTER, "Drop packages, game folders or images to add them", theme::bold(22.0), Color32::WHITE);
     }
 }
 
@@ -554,11 +568,11 @@ impl App {
                 _ => {}
             }
             if let (Ok(pick), Some(cur)) = (std::env::var("PS5PKGTOOL_PICK"), self.current.as_ref()) {
-                if let Some(d) = cur.loaded.decoded.clone() {
-                    if let Some(i) = d.entries.iter().position(|e| !e.is_dir && e.path.contains(&pick)) {
+                if let Some(d) = cur.loaded.files.clone() {
+                    if let Some(i) = d.entries().iter().position(|e| !e.is_dir && e.path.contains(&pick)) {
                         self.file_sel = Some(FileSel::File(i));
                         views::debug_preview(self, ctx, &d, i);
-                    } else if let Some(e) = d.entries.iter().find(|e| e.is_dir && e.path.ends_with(&pick)) {
+                    } else if let Some(e) = d.entries().iter().find(|e| e.is_dir && e.path.ends_with(&pick)) {
                         self.file_sel = Some(FileSel::Dir(e.path.trim_start_matches("/uroot/").to_string()));
                     }
                 }
@@ -586,12 +600,15 @@ impl App {
     }
 }
 
-pub fn kind_label(k: PackageKind) -> (&'static str, bool) {
+pub fn kind_label(k: ItemKind) -> (&'static str, bool) {
     match k {
-        PackageKind::FinalizedDebug => ("FPKG", true),
-        PackageKind::FinalizedRetail => ("RETAIL", false),
-        PackageKind::FinalizedPatchDebug => ("PATCH", false),
-        PackageKind::MetadataContainer => ("CNT", false),
+        ItemKind::Pkg(PackageKind::FinalizedDebug) => ("FPKG", true),
+        ItemKind::Pkg(PackageKind::FinalizedRetail) => ("RETAIL", false),
+        ItemKind::Pkg(PackageKind::FinalizedPatchDebug) => ("PATCH", false),
+        ItemKind::Pkg(PackageKind::MetadataContainer) => ("CNT", false),
+        ItemKind::Folder => ("FOLDER", true),
+        ItemKind::Exfat => ("EXFAT", true),
+        ItemKind::Ffpkg => ("FFPKG", true),
     }
 }
 
@@ -599,8 +616,32 @@ pub fn size_str(n: u64) -> String {
     human(n)
 }
 
+/// winit has no drag-and-drop on Wayland (only X11, Windows and macOS), so on a Wayland desktop
+/// the window runs through XWayland when it is available. P5KG_WAYLAND=1 keeps native Wayland
+/// (no drag and drop).
+#[cfg(target_os = "linux")]
+fn event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let keep = std::env::var_os("P5KG_WAYLAND").is_some_and(|v| v != "0");
+    if wayland && x11 && !keep {
+        Some(Box::new(|b| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            b.with_x11();
+        }))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
+    None
+}
+
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
+        event_loop_builder: event_loop_hook(),
         viewport: egui::ViewportBuilder::default()
             .with_title("P5KG")
             .with_app_id("ps5pkgtool")

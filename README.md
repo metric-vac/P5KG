@@ -171,11 +171,13 @@ Click **Convert game** in the top bar (or **Convert** on a selected package):
   include `sce_sys/param.json`; the dialog warns you if it is missing. (`Extract game` only
   extracts the game's file system, so add `param.json` from **System entries > Export
   sce_sys** if you want to build a package from an extracted folder.)
-- When building an FPKG, raw ELF modules are fake-signed automatically, and `sce_sys/keystone`,
-  `pfs-version.dat` and `about/right.sprx` are regenerated for the package's passcode, as the
-  original tool does.
-- Converting needs free disk space for the output (and, for FPKG, room for one temporary inner
-  image next to the output).
+- FPKGs are built with [PS5Upload](https://github.com/phantomptr/ps5upload)'s packaging
+  pipeline (vendored in `vendor/`), which makes packages the console installs and launches:
+  a plaintext outer image, a native block layout, a debug license and launch-safe `param.json`.
+  Packages made by P5KG 0.1.0 do not launch (error CE-100096-6); convert them again.
+- Raw ELF modules are fake-signed automatically, and already signed ones get the package's
+  content id.
+- Converting needs free disk space for the output.
 - File names must be ASCII (a limit of the PS5 file systems).
 
 ## Command line
@@ -185,8 +187,7 @@ ps5pkgtool convert <source> [output] [options]   convert a dump folder, .pkg, .e
     --to fpkg|exfat|ffpkg                         target (default: from the output extension)
     --compression fast|balanced|smallest|stored   FPKG compression (default: balanced)
     --content-id <ID>      override the content ID from param.json
-    --seed <32 hex digits> byte-reproducible FPKG
-    --no-fake-sign         keep raw ELF modules as they are
+    --legacy-writer        use P5KG 0.1.0's own FPKG writer (its packages do not launch)
     --force                overwrite an existing output file
 
 ps5pkgtool info     <pkg>                  header, segments, param.json, NAPS map, inner PFS, PlayGo
@@ -265,7 +266,7 @@ Measured on Sifu (a 9 GB Kraken FPKG with 19.5 GB of game data, 114 files) on a 
 | Extract the whole game | 52.5 s | 12.7 s |
 | Decode / verify every block | 48.5 s | 2.5 s |
 | `info` | 0.15 s | 0.01 s |
-| Package to FPKG (Balanced) | | 75 s |
+| Package to FPKG (Balanced) | | 220 s |
 | Dump folder to `.exfat` | | 10 s |
 | Dump folder to `.ffpkg` | | 26 s |
 
@@ -307,6 +308,8 @@ It builds on the work of:
   ProsperoPkgTool engine (MIT);
 - **SvenGDK**: UFS2Tool (BSD-2-Clause), the basis of the FFPKG writer;
 - **maxton**: LibOrbisPkg (GPL-3.0); **Powzix**: ooz Kraken decoder (GPL-3.0).
+- **phantomptr**: [PS5Upload](https://github.com/phantomptr/ps5upload) (GPL-3.0), whose FPKG
+  pipeline P5KG builds packages with.
 
 Their license notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). P5KG is not
 affiliated with Sony Interactive Entertainment. PlayStation and PS5 are trademarks of Sony

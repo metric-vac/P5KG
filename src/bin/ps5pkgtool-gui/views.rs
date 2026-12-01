@@ -2,14 +2,12 @@
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, TextureOptions, Ui, pos2, vec2};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use crate::theme::{self, Palette};
 use crate::widgets::{self, card, card_title, chip, kv, kv_mono, tint};
-use crate::work::{self, DirNode, Pick};
+use crate::work::{self, DirNode, FileSrc, ItemKind, Pick};
 use crate::{App, Current, FileSel, Preview, Tab, kind_label};
 use ps5pkgtool::extract;
-use ps5pkgtool::inner::Decoded;
 use ps5pkgtool::naps;
 use ps5pkgtool::util::human;
 
@@ -51,7 +49,7 @@ pub fn central(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.4);
                 ui.add(egui::Spinner::new().size(28.0).color(p.accent));
-                ui.label(RichText::new("Opening package…").color(p.muted));
+                ui.label(RichText::new("Opening…").color(p.muted));
             });
         });
         return;
@@ -62,7 +60,7 @@ pub fn central(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
         ui.vertical_centered(|ui| {
             ui.set_max_width(560.0);
             card(ui, &p, |ui| {
-                ui.label(RichText::new("Couldn't open this package").font(theme::bold(18.0)).color(p.err));
+                ui.label(RichText::new("Couldn't open this").font(theme::bold(18.0)).color(p.err));
                 ui.label(RichText::new(path.display().to_string()).color(p.muted).small());
                 ui.add_space(6.0);
                 ui.label(RichText::new(err).color(p.text));
@@ -79,8 +77,17 @@ pub fn central(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     Frame::new().inner_margin(Margin { left: 28, right: 28, top: 4, bottom: 0 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 26.0;
-            let has_files = app.current.as_ref().and_then(|c| c.loaded.decoded.as_ref()).is_some();
-            for (t, name) in [(Tab::Overview, "Overview"), (Tab::Files, "Files"), (Tab::Metadata, "param.json"), (Tab::Entries, "System entries")] {
+            let has_files = app.current.as_ref().and_then(|c| c.loaded.files.as_ref()).is_some();
+            let is_pkg = app.current.as_ref().and_then(|c| c.loaded.pkg.as_ref()).is_some();
+            let tabs: &[(Tab, &str)] = if is_pkg {
+                &[(Tab::Overview, "Overview"), (Tab::Files, "Files"), (Tab::Metadata, "param.json"), (Tab::Entries, "System entries")]
+            } else {
+                &[(Tab::Overview, "Overview"), (Tab::Files, "Files"), (Tab::Metadata, "param.json")]
+            };
+            if !is_pkg && app.tab == Tab::Entries {
+                app.tab = Tab::Overview;
+            }
+            for &(t, name) in tabs {
                 let enabled = t != Tab::Files || has_files;
                 let sel = app.tab == t;
                 let color = if sel {
@@ -122,21 +129,69 @@ fn welcome(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     ui.vertical_centered(|ui| {
         ui.label(RichText::new("P5KG").font(theme::bold(34.0)).color(p.text));
         ui.add_space(4.0);
-        ui.label(RichText::new("Inspect, verify and extract PS5 packages — natively, on every core.").size(16.0).color(p.muted));
+        ui.label(RichText::new("Inspect, verify, extract and convert PS5 games — natively, on every core.").size(16.0).color(p.muted));
         ui.add_space(24.0);
         ui.horizontal(|ui| {
             let w = 330.0;
             ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
-            if widgets::primary_button(ui, &p, "+  Open package").clicked() {
-                app.pick(ctx, Pick::OpenPackages, None);
-            }
+            open_menu(app, ui, ctx);
             if widgets::ghost_button(ui, &p, "🗁  Add library folder").clicked() {
                 app.pick(ctx, Pick::AddFolder, None);
             }
         });
         ui.add_space(14.0);
-        ui.label(RichText::new("or drag & drop .pkg files and folders anywhere  ·  Ctrl+O").color(p.muted).small());
+        ui.label(RichText::new("or drag & drop packages, game folders and images anywhere  ·  Ctrl+O").color(p.muted).small());
     });
+}
+
+/// The "Open" dropdown: package, game folder (dump), or other formats (game images).
+pub fn open_menu(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
+    let p = app.pal;
+    let button = egui::Button::new(RichText::new("+  Open        ").color(Color32::WHITE).font(theme::bold(14.0)))
+        .fill(p.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(vec2(0.0, 34.0));
+    let mut pick = None;
+    let r = egui::menu::menu_custom_button(ui, button, |ui| {
+        ui.set_max_width(250.0);
+        let item = |ui: &mut Ui, title: &str, sub: &str| -> bool {
+            let r = ui.add(egui::Button::new(RichText::new(title).color(p.text)).frame(false).min_size(vec2(230.0, 26.0)));
+            let r = r.on_hover_text(sub);
+            r.clicked()
+        };
+        if item(ui, "PS5 package (.pkg)…", "Open one or more .pkg files  (Ctrl+O)") {
+            pick = Some(Pick::OpenPackages);
+            ui.close_menu();
+        }
+        if item(ui, "Game folder (dump)…", "Open an unpacked game folder (the one containing eboot.bin and sce_sys)") {
+            pick = Some(Pick::OpenGameFolder);
+            ui.close_menu();
+        }
+        ui.separator();
+        ui.menu_button(RichText::new("Other").color(p.text), |ui| {
+            ui.set_min_width(230.0);
+            if item(ui, "FFPKG image (.ffpkg)…", "UFS2 game image") {
+                pick = Some(Pick::OpenImages("ffpkg"));
+                ui.close_menu();
+            }
+            if item(ui, "exFAT image (.exfat)…", "exFAT game image") {
+                pick = Some(Pick::OpenImages("exfat"));
+                ui.close_menu();
+            }
+            if item(ui, "Any game image…", ".ffpkg or .exfat") {
+                pick = Some(Pick::OpenImages(""));
+                ui.close_menu();
+            }
+        });
+    });
+    // Dropdown chevron at the right edge of the button.
+    let rr = r.response.rect;
+    widgets::paint_icon(ui.painter(), widgets::Icon::ChevronDown, pos2(rr.right() - 16.0, rr.center().y), 16.0, Color32::WHITE);
+    r.response.on_hover_text("Open a package, a game folder, or a game image");
+    if let Some(k) = pick {
+        app.pick(ctx, k, None);
+    }
 }
 
 fn hero(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
@@ -185,10 +240,12 @@ fn hero(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     let title = display_title(cur);
     let tid = param_str(cur, "titleId").or_else(|| param_str(cur, "TITLE_ID")).unwrap_or_default();
     let ver = param_str(cur, "contentVersion").or_else(|| param_str(cur, "APP_VER")).unwrap_or_default();
-    let cid = cur.loaded.pkg.cnt.content_id.clone();
-    let kind = cur.loaded.pkg.kind;
-    let size = cur.loaded.pkg.file_size;
+    let cid = cur.loaded.content_id.clone();
+    let kind = cur.loaded.kind;
+    let size = cur.loaded.size;
     let decoded = cur.loaded.decoded.is_some();
+    let is_pkg = cur.loaded.pkg.is_some();
+    let has_files = cur.loaded.files.is_some();
     let inner_rect = rect.shrink2(vec2(28.0, 24.0));
     let isz = if compact { 100.0 } else { 112.0 };
     let icon_rect = Rect::from_min_size(pos2(inner_rect.left(), inner_rect.bottom() - isz), vec2(isz, isz));
@@ -209,7 +266,12 @@ fn hero(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                 Some("65536") => chip(ui, "APP", p.accent, tint(p.accent, 36)),
                 _ => {}
             }
-            if cur.loaded.pkg.entries.iter().any(|e| e.id == 5248) {
+            let trophies = match (&cur.loaded.pkg, &cur.loaded.game) {
+                (Some(pkg), _) => pkg.entries.iter().any(|e| e.id == 5248),
+                (None, Some(g)) => g.files.iter().any(|f| f.path.starts_with("sce_sys/trophy")),
+                _ => false,
+            };
+            if trophies {
                 chip(ui, "TROPHIES", p.warn, tint(p.warn, 30));
             }
         }); }
@@ -222,24 +284,24 @@ fn hero(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             line.push(format!("v{ver}"));
         }
         line.push(human(size));
-        line.push(cid.clone());
+        if !cid.is_empty() {
+            line.push(cid.clone());
+        }
         ui.add(egui::Label::new(RichText::new(line.join("   ·   ")).color(p.muted)).truncate());
         if !compact {
             ui.add_space(4.0);
         }
         ui.horizontal(|ui| {
-            if decoded {
-                if widgets::primary_button(ui, &p, "⬇  Extract game").clicked() {
-                    action = Some("extract");
-                }
-                if widgets::ghost_button(ui, &p, "✔  Verify").clicked() {
-                    action = Some("verify");
-                }
+            if has_files && kind != ItemKind::Folder && widgets::primary_button(ui, &p, "⬇  Extract game").clicked() {
+                action = Some("extract");
+            }
+            if decoded && widgets::ghost_button(ui, &p, "✔  Verify").clicked() {
+                action = Some("verify");
             }
             if widgets::ghost_button(ui, &p, "⟳  Convert").clicked() {
                 action = Some("convert");
             }
-            if widgets::ghost_button(ui, &p, "Export sce_sys").clicked() {
+            if is_pkg && widgets::ghost_button(ui, &p, "Export sce_sys").clicked() {
                 action = Some("entries");
             }
             ui.menu_button(RichText::new("•••").size(13.0).color(p.text), |ui| {
@@ -252,15 +314,15 @@ fn hero(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                     action = Some("decrypt");
                     ui.close_menu();
                 }
-                if ui.button("Show package in file manager").clicked() {
+                if ui.button("Show in file manager").clicked() {
                     action = Some("reveal");
                     ui.close_menu();
                 }
-                if ui.button("Copy content ID").clicked() {
+                if !cid.is_empty() && ui.button("Copy content ID").clicked() {
                     action = Some("copycid");
                     ui.close_menu();
                 }
-                if ui.button("Copy package path").clicked() {
+                if ui.button("Copy path").clicked() {
                     action = Some("copypath");
                     ui.close_menu();
                 }
@@ -292,7 +354,11 @@ fn hero(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
 fn overview(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     let p = app.pal;
     let cur = app.current.as_ref().unwrap();
-    let pkg = &cur.loaded.pkg;
+    let Some(pkg) = cur.loaded.pkg.clone() else {
+        game_overview(app, ui);
+        return;
+    };
+    let pkg = &pkg;
     // Status banner when the payload can't be opened.
     if let Some(err) = &cur.loaded.decode_error {
         Frame::new()
@@ -459,11 +525,110 @@ fn overview(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     }
 }
 
-fn payload_card(ui: &mut Ui, p: &Palette, d: &Decoded) {
+fn title_card(ui: &mut Ui, p: &Palette, cur: &Current) {
+    card(ui, p, |ui| {
+        card_title(ui, p, "Title");
+        egui::Grid::new("title-grid").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
+            kv(ui, p, "Name", display_title(cur));
+            for (k, label) in [
+                ("titleId", "Title ID"),
+                ("contentId", "Content ID"),
+                ("contentVersion", "Version"),
+                ("masterVersion", "Master version"),
+                ("applicationCategoryType", "Category"),
+                ("requiredSystemSoftwareVersion", "Required firmware"),
+                ("sdkVersion", "SDK version"),
+                ("defaultLanguage", "Default language"),
+                ("TITLE_ID", "Title ID"),
+                ("APP_VER", "App version"),
+                ("VERSION", "Version"),
+                ("SYSTEM_VER", "System version"),
+            ] {
+                if let Some(v) = param_str(cur, k) {
+                    let v = if matches!(k, "requiredSystemSoftwareVersion" | "sdkVersion" | "SYSTEM_VER") { fw_version(&v) } else { v };
+                    kv(ui, p, label, v);
+                }
+            }
+        });
+    });
+}
+
+/// Overview for a game folder or image.
+fn game_overview(app: &mut App, ui: &mut Ui) {
+    let p = app.pal;
+    let cur = app.current.as_ref().unwrap();
+    let Some(g) = cur.loaded.game.clone() else { return };
+    if cur.loaded.param.is_none() {
+        Frame::new()
+            .fill(tint(p.warn, 24))
+            .stroke(Stroke::new(1.0, tint(p.warn, 120)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("⚠").color(p.warn));
+                    ui.label(RichText::new("No sce_sys/param.json or param.sfo found. Converting to a package needs sce_sys/param.json.").color(p.text));
+                });
+            });
+        ui.add_space(12.0);
+    }
+    let wide = ui.available_width() > 900.0;
+    let left = |ui: &mut Ui| {
+        title_card(ui, &p, cur);
+        ui.add_space(14.0);
+        card(ui, &p, |ui| {
+            card_title(ui, &p, "Source");
+            egui::Grid::new("src-grid").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
+                kv(ui, &p, "Type", cur.loaded.kind.describe());
+                kv(ui, &p, "Location", cur.loaded.path.display().to_string());
+                kv(ui, &p, "Size", format!("{}  ({} bytes)", human(cur.loaded.size), cur.loaded.size));
+                kv(ui, &p, "Opened in", format!("{} ms", cur.loaded.load_ms));
+            });
+        });
+    };
+    let right = |ui: &mut Ui| {
+        card(ui, &p, |ui| {
+            card_title(ui, &p, "Contents");
+            let files = g.files.len();
+            let dirs = cur.loaded.tree.dirs.len();
+            ui.horizontal(|ui| {
+                for (v, l) in [(human(g.total), "game data"), (files.to_string(), "files"), (dirs.to_string(), "top-level folders")] {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(v).font(theme::bold(22.0)).color(p.text));
+                        ui.label(RichText::new(l).color(p.muted).small());
+                    });
+                    ui.add_space(22.0);
+                }
+            });
+            ui.add_space(6.0);
+            egui::Grid::new("contents-grid").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
+                let has = |n: &str| if g.files.iter().any(|f| f.path == n) { "present" } else { "missing" };
+                kv(ui, &p, "eboot.bin", has("eboot.bin"));
+                kv(ui, &p, "sce_sys/param.json", has("sce_sys/param.json"));
+                let modules = g.files.iter().filter(|f| f.path.ends_with(".prx") || f.path.ends_with(".sprx")).count();
+                kv(ui, &p, "Modules (.prx/.sprx)", modules.to_string());
+            });
+        });
+    };
+    if wide {
+        ui.columns(2, |c| {
+            let (a, b) = c.split_at_mut(1);
+            left(&mut a[0]);
+            right(&mut b[0]);
+        });
+    } else {
+        left(ui);
+        ui.add_space(14.0);
+        right(ui);
+    }
+}
+
+fn payload_card(ui: &mut Ui, p: &Palette, d: &ps5pkgtool::inner::Decoded) {
     card(ui, p, |ui| {
         card_title(ui, p, "Payload");
         let b = d.blocks();
-        let stored = b.iter().filter(|x| !x.is_kraken && !x.is_zero_hole && !x.is_alias).count();
+        let stored = b.iter().filter(|x| !x.is_kraken && !x.is_zero_hole && !x.is_fill && !x.is_alias).count();
         let kr = b.iter().filter(|x| x.is_kraken).count();
         let ctot: i64 = b.iter().map(|x| x.compressed_length as i64).sum();
         let utot: i64 = b.iter().map(|x| x.uncompressed_length as i64).sum();
@@ -511,7 +676,7 @@ fn payload_card(ui: &mut Ui, p: &Palette, d: &Decoded) {
 fn files_tab(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     let p = app.pal;
     let Some(cur) = app.current.as_ref() else { return };
-    let Some(dec) = cur.loaded.decoded.clone() else { return };
+    let Some(dec) = cur.loaded.files.clone() else { return };
     let tree = cur.loaded.tree.clone();
     let mut action: Option<Pick> = None;
     ui.horizontal(|ui| {
@@ -526,7 +691,7 @@ fn files_tab(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             match &app.file_sel {
                 Some(FileSel::File(i)) => {
                     if widgets::ghost_button(ui, &p, "Extract file").clicked() {
-                        action = Some(Pick::ExtractFile(dec.entries[*i].path.clone()));
+                        action = Some(Pick::ExtractFile(dec.entries()[*i].path.clone()));
                     }
                 }
                 Some(FileSel::Dir(d)) => {
@@ -553,13 +718,13 @@ fn files_tab(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                         tree_node(ui, &p, &tree, &dec, "", &app.file_sel, &mut new_sel, 0);
                     });
                 } else {
-                    let hits: Vec<usize> = dec.entries.iter().enumerate().filter(|(_, e)| !e.is_dir && e.path.to_lowercase().contains(&q)).map(|(i, _)| i).collect();
+                    let hits: Vec<usize> = dec.entries().iter().enumerate().filter(|(_, e)| !e.is_dir && e.path.to_lowercase().contains(&q)).map(|(i, _)| i).collect();
                     if hits.is_empty() {
                         ui.label(RichText::new("No files match.").color(p.muted));
                     }
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 28.0, hits.len(), |ui, range| {
                         for &i in &hits[range] {
-                            let e = &dec.entries[i];
+                            let e = &dec.entries()[i];
                             let rel = e.path.strip_prefix("/uroot/").unwrap_or(&e.path);
                             if file_row(ui, &p, file_icon(rel), rel, e.size as u64, app.file_sel == Some(FileSel::File(i)), 0).clicked() {
                                 new_sel = Some(FileSel::File(i));
@@ -609,7 +774,7 @@ fn file_row(ui: &mut Ui, p: &Palette, icon: &str, name: &str, size: u64, selecte
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tree_node(ui: &mut Ui, p: &Palette, node: &DirNode, dec: &Arc<Decoded>, prefix: &str, sel: &Option<FileSel>, new_sel: &mut Option<FileSel>, depth: usize) {
+fn tree_node(ui: &mut Ui, p: &Palette, node: &DirNode, dec: &FileSrc, prefix: &str, sel: &Option<FileSel>, new_sel: &mut Option<FileSel>, depth: usize) {
     for (name, child) in &node.dirs {
         let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         let id = ui.make_persistent_id(("dir", &path));
@@ -626,7 +791,7 @@ fn tree_node(ui: &mut Ui, p: &Palette, node: &DirNode, dec: &Arc<Decoded>, prefi
         }
     }
     for &i in &node.files {
-        let e = &dec.entries[i];
+        let e = &dec.entries()[i];
         let name = e.path.rsplit('/').next().unwrap_or(&e.path);
         if file_row(ui, p, file_icon(name), name, e.size.max(0) as u64, sel.as_ref() == Some(&FileSel::File(i)), depth).clicked() {
             *new_sel = Some(FileSel::File(i));
@@ -675,17 +840,17 @@ fn paint_kind_icon(painter: &egui::Painter, p: &Palette, kind: &str, c: egui::Po
     }
 }
 
-fn load_preview(app: &mut App, ctx: &egui::Context, dec: &Decoded, i: usize) {
-    let e = &dec.entries[i];
+fn load_preview(app: &mut App, ctx: &egui::Context, dec: &FileSrc, i: usize) {
+    let e = &dec.entries()[i];
     let name = e.path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
     let ext = name.rsplit('.').next().unwrap_or("").to_string();
     let pv = if matches!(ext.as_str(), "png" | "jpg" | "jpeg") && e.size < 32 * 1024 * 1024 {
-        match work::read_inner_head(dec, e, e.size as usize).ok().and_then(|b| work::decode_preview_image(&b)) {
+        match dec.read_head(e, e.size as usize).ok().and_then(|b| work::decode_preview_image(&b)) {
             Some(img) => Preview::Image(ctx.load_texture("preview", img, TextureOptions::LINEAR)),
             None => Preview::Error("Couldn't decode this image.".into()),
         }
     } else {
-        match work::read_inner_head(dec, e, 64 * 1024) {
+        match dec.read_head(e, 64 * 1024) {
             Err(err) => Preview::Error(format!("{err:#}")),
             Ok(b) => {
                 let printable = !b.is_empty() && b.iter().filter(|&&c| c == b'\n' || c == b'\r' || c == b'\t' || (32..127).contains(&c) || c >= 0x80).count() * 100 / b.len() >= 95;
@@ -723,7 +888,7 @@ fn hexdump(b: &[u8]) -> String {
     s
 }
 
-fn preview_pane(app: &mut App, ui: &mut Ui, ctx: &egui::Context, dec: &Decoded, action: &mut Option<Pick>) {
+fn preview_pane(app: &mut App, ui: &mut Ui, ctx: &egui::Context, dec: &FileSrc, action: &mut Option<Pick>) {
     let p = app.pal;
     match &app.file_sel {
         None => {
@@ -738,7 +903,7 @@ fn preview_pane(app: &mut App, ui: &mut Ui, ctx: &egui::Context, dec: &Decoded, 
             ui.label(RichText::new(format!("{}", d.rsplit('/').next().unwrap_or(&d))).font(theme::bold(18.0)).color(p.text));
             ui.label(RichText::new(format!("/{d}")).monospace().color(p.muted));
             let prefix = format!("/uroot/{d}/");
-            let (n, bytes) = dec.entries.iter().filter(|e| !e.is_dir && e.path.starts_with(&prefix)).fold((0, 0i64), |a, e| (a.0 + 1, a.1 + e.size));
+            let (n, bytes) = dec.entries().iter().filter(|e| !e.is_dir && e.path.starts_with(&prefix)).fold((0, 0i64), |a, e| (a.0 + 1, a.1 + e.size));
             ui.add_space(8.0);
             egui::Grid::new("dirinfo").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
                 kv(ui, &p, "Files", n.to_string());
@@ -751,15 +916,17 @@ fn preview_pane(app: &mut App, ui: &mut Ui, ctx: &egui::Context, dec: &Decoded, 
         }
         Some(FileSel::File(i)) => {
             let i = *i;
-            let e = &dec.entries[i];
+            let e = &dec.entries()[i];
             let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_string();
             ui.label(RichText::new(&name).font(theme::bold(18.0)).color(p.text));
             ui.add(egui::Label::new(RichText::new(e.path.strip_prefix("/uroot").unwrap_or(&e.path)).monospace().color(p.muted)).wrap());
             ui.add_space(6.0);
             egui::Grid::new("fileinfo").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
                 kv(ui, &p, "Size", format!("{}  ({} bytes)", human(e.size as u64), e.size));
-                kv_mono(ui, &p, "Mount offset", format!("0x{:X}", e.offset));
-                kv(ui, &p, "Inode", e.inode.to_string());
+                if let FileSrc::Pkg(_) = dec {
+                    kv_mono(ui, &p, "Mount offset", format!("0x{:X}", e.offset));
+                    kv(ui, &p, "Inode", e.inode.to_string());
+                }
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -811,12 +978,12 @@ fn metadata_tab(app: &mut App, ui: &mut Ui) {
     let Some(cur) = app.current.as_ref() else { return };
     let text = cur.loaded.param_text.clone();
     if text.is_empty() {
-        ui.label(RichText::new("This package has no readable param.json / param.sfo.").color(p.muted));
+        ui.label(RichText::new("No readable param.json / param.sfo.").color(p.muted));
         return;
     }
     let mut copy = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(if cur.loaded.pkg.find_entry(work::PARAM_JSON_ID).is_some() { "sce_sys/param.json" } else { "sce_sys/param.sfo" }).monospace().color(p.muted));
+        ui.label(RichText::new(cur.loaded.param_name).monospace().color(p.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::ghost_button(ui, &p, "Copy").clicked() {
                 copy = true;
@@ -883,7 +1050,7 @@ fn json_job(text: &str, p: &Palette) -> egui::text::LayoutJob {
 fn entries_tab(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     let p = app.pal;
     let Some(cur) = app.current.as_ref() else { return };
-    let pkg = cur.loaded.pkg.clone();
+    let Some(pkg) = cur.loaded.pkg.clone() else { return };
     let mut action = None;
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} entries in the CNT container (sce_sys metadata)", pkg.entries.len())).color(p.muted));
@@ -981,7 +1148,7 @@ pub fn folders_popover(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new(f.display().to_string()).color(p.text).small()).truncate()).on_hover_text(f.display().to_string());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("✕").color(p.muted)).frame(false)).on_hover_text("Remove folder").clicked() {
+                    if widgets::painted_icon_button_ex(ui, &p, widgets::Icon::Trash, "Remove folder from the library (files are not deleted)", 26.0, true).clicked() {
                         remove = Some(i);
                     }
                 });
@@ -1006,8 +1173,12 @@ pub fn folders_popover(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
 
 pub fn on_picked(app: &mut App, ctx: &egui::Context, purpose: Pick, paths: Vec<PathBuf>) {
     match purpose {
-        Pick::OpenPackages | Pick::AddFolder => {
+        Pick::OpenPackages | Pick::OpenImages(_) | Pick::AddFolder => {
             app.add_paths(ctx, paths);
+            return;
+        }
+        Pick::OpenGameFolder => {
+            app.add_paths_as(ctx, paths, true);
             return;
         }
         Pick::ConvertSourceFolder | Pick::ConvertSourceFile => {
@@ -1030,10 +1201,36 @@ pub fn on_picked(app: &mut App, ctx: &egui::Context, purpose: Pick, paths: Vec<P
     let title = display_title(cur);
     let pkg = cur.loaded.pkg.clone();
     let dec = cur.loaded.decoded.clone();
+    let game = cur.loaded.game.clone();
     let tid = param_str(cur, "titleId").unwrap_or_default();
     let ver = param_str(cur, "contentVersion").unwrap_or_default();
     app.settings.last_output = Some(if target.is_dir() { target.clone() } else { target.parent().map(|p| p.to_path_buf()).unwrap_or_default() });
     match purpose {
+        Pick::ExtractAll | Pick::ExtractFolder(_) if game.is_some() => {
+            let g = game.unwrap();
+            let (sel, sub) = match &purpose {
+                Pick::ExtractFolder(d) => (Some(format!("/uroot/{d}")), d.rsplit('/').next().unwrap_or(d).to_string()),
+                _ => (None, safe_name(&if tid.is_empty() { title.clone() } else if ver.is_empty() { tid.clone() } else { format!("{tid}-v{ver}") })),
+            };
+            let out = target.join(sub);
+            let label = match &sel {
+                Some(d) => format!("Extract {}/  ·  {title}", d.trim_start_matches("/uroot/")),
+                None => format!("Extract {title}"),
+            };
+            app.start_task(label, Some(out.clone()), ctx, move |ctl| {
+                let (n, bytes) = work::extract_game(&g, sel.as_deref(), &out, ctl)?;
+                Ok(format!("{n} files, {}", human(bytes)))
+            });
+        }
+        Pick::ExtractFile(inner) if game.is_some() => {
+            let g = game.unwrap();
+            let open = target.parent().map(|p| p.to_path_buf());
+            let label = format!("Extract {}", inner.rsplit('/').next().unwrap_or(&inner));
+            app.start_task(label, open, ctx, move |ctl| {
+                let (_, bytes) = work::extract_game(&g, Some(&inner), &target, ctl)?;
+                Ok(human(bytes))
+            });
+        }
         Pick::ExtractAll | Pick::ExtractFolder(_) => {
             let Some(dec) = dec else { return };
             let (sel, sub) = match &purpose {
@@ -1062,6 +1259,7 @@ pub fn on_picked(app: &mut App, ctx: &egui::Context, purpose: Pick, paths: Vec<P
             });
         }
         Pick::ExtractEntries(ids) => {
+            let Some(pkg) = pkg else { return };
             let out = target.join(format!("{}-sce_sys", safe_name(if tid.is_empty() { &title } else { &tid })));
             let label = format!("Export system entries of {title}");
             app.start_task(label, Some(out.clone()), ctx, move |ctl| {
@@ -1108,6 +1306,6 @@ pub fn on_picked(app: &mut App, ctx: &egui::Context, purpose: Pick, paths: Vec<P
     app.toast("Task started", true);
 }
 
-pub fn debug_preview(app: &mut App, ctx: &egui::Context, dec: &Decoded, i: usize) {
+pub fn debug_preview(app: &mut App, ctx: &egui::Context, dec: &FileSrc, i: usize) {
     load_preview(app, ctx, dec, i);
 }

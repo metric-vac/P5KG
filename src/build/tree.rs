@@ -40,7 +40,7 @@ fn wanted_cnt_entry(id: u32) -> bool {
     match id {
         1026 | 1027 => true,                          // nptitle.dat / npbind.dat
         1024 | 1025 | 1028..=1034 => false,           // license / selfinfo / deltas / imagedigs
-        4097 | 4098 | 4099 | 8208 | 8209 => false,     // PlayGo tables are regenerated
+        4098 | 4099 | 8208 | 8209 => false,            // PlayGo tables are regenerated
         x => x >= 1024,
     }
 }
@@ -69,7 +69,10 @@ pub fn from_pkg(path: &Path, passcode: Option<&str>) -> Result<Vec<SrcFile>> {
             continue;
         }
         let name = e.output_name();
-        if name.starts_with("entry_0x") || name.to_ascii_lowercase().contains("playgo") {
+        // PlayGo tables are regenerated; the old chunk table and scenario are kept only so the
+        // builder can read the game's languages from them (they are not packaged again).
+        let lname = name.rsplit('/').next().unwrap_or(&name).to_ascii_lowercase();
+        if name.starts_with("entry_0x") || (lname.contains("playgo") && !matches!(lname.as_str(), "playgo-chunk.dat" | "playgo-scenario.json")) {
             continue;
         }
         let rel = if name.starts_with("sce_sys/") { name } else { format!("sce_sys/{name}") };

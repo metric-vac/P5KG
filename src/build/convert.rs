@@ -98,6 +98,10 @@ pub fn convert(src: &Path, out: &Path, target: Target, opts: &PkgOptions, src_pa
     if src.canonicalize().ok() == out.canonicalize().ok() && out.exists() {
         bail!("The output path must be different from the source.");
     }
+    if target == Target::Fpkg && !opts.legacy_writer {
+        let r = super::upkg::build(src, out, opts, src_passcode, ctl)?;
+        return Ok(ConvertReport { path: r.path, size: r.size, files: r.files });
+    }
     ctl.begin("Reading the source", 0);
     let files = gather(src, src_passcode)?;
     if files.is_empty() {

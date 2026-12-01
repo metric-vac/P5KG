@@ -1,0 +1,18 @@
+[package]
+name = "ps5upload-pkg"
+edition = "2021"
+license = "GPL-3.0-or-later"
+version = "13.0.15"
+publish = false
+
+[dependencies]
+# PS3 NPDRM packages: SHA-1 keystream (debug) and AES-128 counter mode (retail).
+aes = "0.9"
+sha1 = "0.11"
+blake3 = { version = "1", features = ["rayon"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[lints.rust]
+unexpected_cfgs = "allow"

@@ -1,8 +1,118 @@
 # CLAUDE.md — P5KG (ps5pkgtool), Rust port of "PS5 PKG Tool" v1.3.0
 
-Native Linux reimplementation of `../PS5 PKG Tool.exe` (SvenGDK, .NET 10 WPF single-file app).
-The read / inspect / verify / extract path is done; the rest of the original is listed in
-**Missing features** below, each with the decompiled C# class to port from.
+Native Linux + Windows reimplementation of PS5 PKG Tool (pearlxcore, .NET 10 WPF app; original
+C# source in `../PS5PKGTool`). Published as **P5KG**. Done: read / inspect / verify / extract,
+and game conversion (dump folder / .pkg / .exfat / .ffpkg -> FPKG, .exfat, .ffpkg). The rest of
+the original is listed in **Missing features** below, each with the C# class to port from.
+
+## Project state (read first)
+
+- **GitHub:** `metric-vac/P5KG`, currently **private** (the user asked to keep it private "for now").
+  The default branch is `main`. Release v0.1.0 has Linux and Windows archives. Release v0.1.1 ships
+  the extraction fix and the launchable FPKG pipeline. Commit
+  only when asked, end commit messages with the Co-Authored-By trailer, and don't change
+  visibility without being asked.
+- **Product name:** the window title, header and .desktop entry say "P5KG". The binaries are still
+  `ps5pkgtool` / `ps5pkgtool-gui`. The eframe app id and storage key stay `ps5pkgtool` so the
+  user's saved settings survive.
+- **After every change the user wants to use:** run `packaging/install.sh` (installs into
+  `~/.local/bin` plus the app-menu entry) and copy `target/release/ps5pkgtool{,-gui}` over the
+  copies in `../` (`PS5PKG/ps5pkgtool`, `PS5PKG/ps5pkgtool-gui`). The user expects both.
+- **Releases:** pushing a `v*` tag runs `.github/workflows/release.yml`, which builds on
+  ubuntu-22.04 (glibc 2.35) and windows-latest (MSVC) and uploads
+  `P5KG-<tag>-{linux-x86_64.tar.gz,windows-x86_64.zip}` plus `.sha256`. `ci.yml` builds and
+  tests both OSes on every push to main. Don't upload locally built Linux binaries: Fedora's glibc
+  is too new for older distros.
+- **User test data:** `~/Downloads/fpkgs/UP2703-PPSA05132_00-WUGUAN0000000001-A0124-V0124.pkg`
+  (Sifu, 9 GB). The user deleted the Sifu dump folder that used to sit next to it. That dump had
+  no `sce_sys/param.json`, so dump -> FPKG failed by design while .pkg -> FPKG worked. The user
+  also extracts other games (e.g. Minecraft, which has thousands of small files).
+- **`/tmp` is a 16 GB tmpfs.** Write full-size test outputs (about 20 GB) under the project
+  folder (e.g. `../test-out`) and delete them afterwards. The user once hit ENOSPC/EDQUOT there.
+
+### History
+- 2026-11-26/27: read/extract port; the user added the original C# source; roadmap written.
+- 2026-12-01: game conversion. The FPKG builder was ported from the decompiled
+  `ProsperoPkgTool.dll`; exFAT and UFS2 writers from `PS5PKGTool.Ffpfsc` / `.Ufs2`. Added the CLI
+  `convert` and the GUI "Convert game" dialog (FPKG compression Fast / Balanced (recommended) /
+  Smallest / Stored; images .ffpkg and/or .exfat; output folder picker). Windows support
+  (`util::FileExt`, Segoe UI/Consolas fonts, Explorer, `windows_subsystem`). Repo, README,
+  screenshots, notices and workflows. Fixes: .pkg sources must strip `/uroot/` (the walk starts
+  at the PFS super-root); the GUI file tree shows only `/uroot`; extraction hit "Too many open
+  files (os error 24)" on Minecraft and now keeps at most 16 output files open per worker
+  (`MAX_OPEN_PER_WORKER` in extract.rs).
+- 2026-12-01 (later; **uncommitted**: the user said not to commit yet, and the v0.1.1 release
+  is still pending): (1) The GUI "+ Open" button is a dropdown with PS5 package (.pkg), Game
+  folder (dump), and Other > FFPKG / exFAT / any image. Game folders and images are first-class
+  library entries (`work::ItemKind`, `GameSrc`, `FileSrc`): overview, files tab with preview,
+  extract (`work::extract_game`), convert. Library folders now also pick up .ffpkg/.exfat and
+  dump folders (a dir with sce_sys/param.json|param.sfo is one entry, not recursed).
+  (2) Drag and drop: winit 0.30 has none on Wayland, so `event_loop_hook()` in gui main.rs runs
+  the window through XWayland when both WAYLAND_DISPLAY and DISPLAY are set
+  (`P5KG_WAYLAND=1` keeps native Wayland, without drag and drop). (3) The library-folder remove
+  icon (`✕`, rendered as an empty box) and the other box glyphs are painted icons
+  (`widgets::Icon`, `painted_icon_button`). (4) Speed: balanced FPKG of Nine Sols (28.6 GB
+  payload) went from 85.5 s to 27.4 s with byte-identical output (`--seed`). Kraken
+  `find_match` uses 8-byte compares, an early reject at best_len, a min_len for lazy checks,
+  and unchecked indexing (tested against the original in `find_match_matches_reference`). The
+  inner-image loop is a read/encode/write pipeline that batches small files. SI: per-block
+  meta18 hashes run in parallel and alongside the package SHA3, which reads on its own thread.
+  GPU acceleration was looked at and not done: Kraken LZ parsing is serial and branchy, AES
+  already uses AES-NI, and SHA3 over the package is one sequential stream (about 384 MB/s,
+  about 11 s for 4 GB, now the floor of that stage).
+- 2026-12-01 (evening, also **uncommitted**): the user reported a converted FPKG failing to
+  start on the console with CE-100096-6 and put PS5Upload (a GPL builder whose packages launch)
+  in `../ps5upload/`. Our output was a faithful ProsperoPkgTool layout and lacked several things
+  PS5Upload adds; all now in `src/build/launch.rs`: debug `license.dat`/`license.info` CNT
+  entries (0x400 key 3, 0x401 key 4, named; RIF debug keys) and CNT header DRM type 0x10 (also
+  in the "content" general digest); `param.json` made launchable (applicationDrmType standard,
+  versionFileUri cleared, origin/targetContentVersion removed, serviceIdForSharing blanked,
+  contentId/titleId = package id, attributePub size class) and kept in the inner image too;
+  `playgo-scenario.json` (0x3000) in the game's languages; stale leftovers left out
+  (origin/target-param.json, old PlayGo tables, license files, sce_sc ...); nptitle/npbind/
+  trophy/uds/pic1/pic2 kept in the image, pic1.png/pic2.png no longer CNT entries; the
+  "target" general digest moved to slot 11 (0x180) and "system" over 8 ids; FIH 0x9C is the
+  full BCD content version; `ampr_emu.index` regenerated from the packaged files (unless
+  LZ4/zstd packed); classic-header fake SELFs get the content-id prefix in their NPDRM block.
+  Check: build PS5Upload's crate standalone (copy `engine/crates/ps5upload-{fpkg,pkg}` into a
+  scratch workspace, its full workspace needs a missing submodule) and run its examples
+  `fpkg_verify` on our output and `fpkg_build` on an .exfat of the same game: for Nine Sols our
+  CNT entries, license bytes, scenario, param.json and every inner file match PS5Upload's
+  (ampr_emu.index differs only in mtime) and its verifier passes. Remaining difference: the
+  inner image / NAPS layout (ours: ProsperoPkgTool's coffset dialects, inner image not padded to
+  64 KiB; PS5Upload and Sony: native-span-v1, block-aligned). PS5Upload's verifier flags the
+  unaligned length on Sifu. Not verified on hardware; if the console still refuses, port
+  PS5Upload's image writer (`kraken_image.rs`, `naps.rs`, `plan.rs`).
+- **2026-12-01, CE-100096-6 follow-up:** the launch fix alone still failed on hardware (Nine Sols
+  and Sifu, installed through PS5Upload). The actual cause: we AES-XTS encrypted the outer image as
+  Sony's debug packages are, and the console authenticates such an image against Sony's keys at
+  mount time. PS5Upload's default (`ImageMode::PlaintextNoAuth`) stores the outer blocks in the
+  clear with `PPRPLAIN-NOAUTH!` in the seed slots (outer superblock 0x370, CNT 0x4A0), which the
+  jailbroken console's PPR read path serves unauthenticated; plaintext builds also zero every PFS
+  timestamp. `build_fpkg` now does the same (`PkgOptions::encrypt_outer`, CLI `--encrypt-outer`
+  for the old behaviour; `--seed` only applies with it). Both verifiers pass; hardware test pending.
+  If it still fails, the NAPS/image-writer difference above is next.
+- **2026-12-01, image writer:** still CE-100096-6 with the plaintext outer image. PS5Upload's
+  crates `ps5upload-fpkg`/`ps5upload-pkg` are now vendored unmodified in `vendor/` (standalone
+  manifests, no tests/examples) and `convert --to fpkg` builds through
+  `ps5upload_fpkg::build::build_controlled` (`src/build/upkg.rs`): its data-first inner image,
+  Kraken block layout with native-span NAPS, plaintext outer image, CNT/FIH/SI and its read-back
+  verification. Nine Sols: 3.26 GiB in 166 s (our writer: 3.93 GiB in 27 s); our `verify` reads
+  it as native-span-v1 and decodes every block. Our own writer stays behind `--legacy-writer`
+  (`PkgOptions::legacy_writer`); `--no-fake-sign` and `--seed` without `--encrypt-outer` have no
+  effect on the new path. Hardware test pending. To update the vendored code, recopy `src/` from
+  `PS5PKG/ps5upload/engine/crates/` and keep the manifests.
+  Hardware: both Nine Sols and Sifu launch (confirmed by the user 2026-12-01). The vendored
+  `build.rs` carries one P5KG patch, `BuildRequest::open` (`SourceOpener`): `upkg.rs` falls back
+  to our reader (`tree::from_pkg`) for packages PS5Upload's reader rejects (ProsperoPkgTool / P5KG
+  0.1.0 coffset dialects, custom passcodes). Re-apply it when updating the vendored copy.
+- **2026-12-01, fill blocks:** our NAPS parsers treated every `even=1, kde=0, 8-byte half` record
+  as a zero hole. Those are bare one-symbol Kraken entropy halves, a repeated byte that need not be
+  zero (Nine Sols: 0xCD and 0x22 runs in two `.resS` files). `InnerBlock::is_fill` now decodes
+  them with the vendored `kraken::decode_block` (short tail blocks decode at full half size), so
+  extraction and every conversion from a `.pkg` get the right bytes. P5KG 0.1.0 conversions from
+  `.pkg` sources have zeros baked into such runs.
+- **v0.1.1** released with all of the above.
 
 ## Layout
 
@@ -29,13 +139,20 @@ src/lib.rs          engine crate (shared by both binaries)
     cnt.rs          CNT, RSA (deterministic PKCS#1 + MT19937), keystone, entry AES-CBC, FIH header
     si.rs           SI ZIP (naps_meta_18/300, playgo-chunk.crc), PlayGo single-chunk/hash/ficm
     media.rs        param.json, sce_sys -> CNT media (+PNG->BC7 DDS), fake SELF, UCP repair
+    launch.rs       launch requirements (from PS5Upload): debug license, param.json rewrites,
+                    PlayGo scenario, stale-file rules, ampr_emu.index, fself content id
+    upkg.rs         FPKG target: drives the vendored PS5Upload pipeline (vendor/ps5upload-fpkg)
     keys/           RSA moduli, right.sprx, exFAT up-case table (from ProsperoPkgTool.dll / Ffpfsc)
     image/exfat.rs  exFAT writer (ExfatImage, byte-identical) + reader
     image/ufs2.rs   UFS2/FFPKG writer (Ufs2ImageCreator newfs+populate+patch, single pass) + reader
 src/main.rs         CLI `ps5pkgtool` (clap)
 src/bin/ps5pkgtool-gui/  GUI (eframe/egui 0.31): main.rs app+panels, views.rs tabs/actions,
                     widgets.rs styled widgets, theme.rs palette/fonts, work.rs background jobs
-packaging/          .desktop, SVG icon, install.sh (user-local install)
+src/bin/ps5pkgtool-gui/convert_ui.rs  "Convert game" dialog (launch() spawns one task per target)
+packaging/          .desktop, SVG icon, install.sh (release archive or source checkout), uninstall.sh
+.github/workflows/  ci.yml (build+test Linux/Windows), release.yml (tag v* -> release archives)
+docs/screenshots/   README screenshots (overview, files, convert)
+THIRD_PARTY_NOTICES.md  MIT (ProsperoPkgTool), BSD-2 (UFS2Tool) notices
 tools/extract_bundle.py  unpacks the .NET single-file bundle inside the .exe
 ```
 
@@ -49,14 +166,22 @@ cargo test --release
 ```
 
 Headless GUI screenshots (development aid, see `App::debug_screenshot` in gui main.rs). Always
-use a throwaway XDG dir so the user's real library settings are not touched:
+use a throwaway XDG dir so the user's real library settings are not touched. `TAB=convert` opens
+the dialog; with `PS5PKGTOOL_OUT=<dir>` it starts the conversion right away. For screenshots
+that will be published: no game artwork (use a package built without icon0/pic0) and no paths
+containing the username (copy the package to e.g. `/tmp/p5kg-demo/Games/` first).
 
 ```sh
 XDG_DATA_HOME=/tmp/x XDG_CONFIG_HOME=/tmp/x WAYLAND_DISPLAY= PS5PKGTOOL_SHOT=out.png \
-  PS5PKGTOOL_TAB=files|meta|entries|verify|extract PS5PKGTOOL_PICK=<inner path substring> \
+  PS5PKGTOOL_TAB=files|meta|entries|verify|extract|convert PS5PKGTOOL_PICK=<inner path substring> \
+  [PS5PKGTOOL_KIND=image PS5PKGTOOL_SRC=<source>] \
   [PS5PKGTOOL_LIGHT=1] [PS5PKGTOOL_OUT=<dir> PS5PKGTOOL_NOWAIT=1] \
   xvfb-run -a -s "-screen 0 1440x900x24" target/release/ps5pkgtool-gui <pkg>
 ```
+
+Windows build/test from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (MinGW is
+installed). Run the .exe with `WINEPREFIX=<scratch prefix> WINEDEBUG=-all wine64 ...`; Linux
+paths are `Z:/...`. Use a throwaway prefix, not the user's default one.
 
 ### Conversion parity checks
 
@@ -101,10 +226,26 @@ Benchmarks (24 cores): full extract 12.7 s vs 52.5 s; decode-all 2.5 s vs 48.5 s
 - Never load whole images into memory; read via `pread` (`util::read_at`) and parallelise over
   NAPS blocks with rayon. Each block is decoded once.
 - Long operations take `Option<&extract::Ctl>` for progress/cancel (the GUI depends on it).
+  Converters take a `build::BuildCtl`: `begin(stage, total)` sets `Ctl.stage`, which the
+  Activity row shows.
+- **Cross-platform:** never use `std::os::unix`. Use `crate::util::FileExt` (`read_at`,
+  `read_exact_at`, `write_all_at`), which maps to pread/pwrite or seek_read/seek_write. Wrap
+  OS-specific GUI actions (xdg-open/D-Bus vs Explorer, fontconfig vs Windows\Fonts) in
+  `#[cfg(windows)]`.
+- **Open files:** never hold one handle per output file across a parallel job. Desktop apps often
+  get a limit of 1024. Close files when done and cap cached handles per worker.
+- **Large reads from a package:** use `build::source::read_mount_parallel` or batched reads
+  (MB-sized). Small reads through it re-decode 256 KiB blocks. Sequential consumers buffer with
+  a chunked reader (see `Chunked` in image/ufs2.rs, and watch its end-of-buffer condition).
 - `kraken::decode_block` turns out-of-bounds panics into `Status::Malformed`; the panic hook in
   both binaries silences panics originating in kraken.rs.
 - GUI: egui **0.31** API (`CornerRadius`, `Margin` is i8, `Frame::new()`, `scope_builder`).
-  Fonts lack many symbols; only use glyphs known to render (✔ ✖ ⬇ 🔍 🗁 ⟳ ☀ 🌙 ·) or paint icons.
+  Fonts lack many symbols; only use glyphs known to render (✔ ✖ ⬇ 🔍 🗁 ⟳ ☀ 🌙 · ⚠ •••) or paint
+  icons (`widgets::Icon`: Trash, Close, Folder, ChevronDown). `→ ◉ ○ ✕ 🗀` render as boxes.
+- GUI testing with clicks: no xdotool here; drive Xvfb with XTest via Python ctypes
+  (libXtst `XTestFakeMotionEvent`/`XTestFakeButtonEvent`) and capture with `import -window root`.
+  Never `pkill -f`/`pgrep -f` a pattern that also occurs in your own command line: it kills
+  the shell.
 - License: GPL-3.0-or-later (derived from LibOrbisPkg and ooz via the original engine).
 
 ## Missing features
@@ -114,8 +255,7 @@ C# class names refer to the decompiled assemblies (namespace in parentheses).
 **Source is now available:** the original's real C# source (GUI, `PS5PKGTool.Core`,
 `PS5PKGTool.Ffpfsc`, `PS5PKGTool.Ufs2`) is in `../PS5PKGTool`; port sections 3–5 from it rather
 than from decompiled output. Only `ProsperoPkgTool.dll` (sections 1–2, MIT, with `.pdb`) still
-needs decompiling. Remaining priorities: patch (LIH) packages, dump folders as library sources,
-GUI passcode entry, then the rest of this list (README.md → "Status and roadmap" is the user-facing summary).
+needs decompiling. Remaining priorities: patch (LIH) packages, GUI passcode entry, then the rest of this list (README.md → "Status and roadmap" is the user-facing summary).
 
 ### 1. Package building (done except the items below; see `src/build/`)
 Not ported yet: SDK/DRM/title-ID/title overrides (`ProsperoPublisherParamJson`), multi-chunk PlayGo
@@ -190,8 +330,7 @@ Original notes:
   original; use a Rust BCn decoder).
 
 ### 5. GUI features of the original (PS5PKGTool.Forms.MainForm, ~16k lines) not yet in ps5pkgtool-gui
-- **Dump folders** (unpacked games) as library sources: `Ps5DumpLocator`, `Ps5LibraryScanner`,
-  "Open Dump Folder…".
+- ~~Dump folders as library sources~~ done (2026-12-01), along with .ffpkg/.exfat images.
 - Details tabs: **Trophies** (bronze/silver/gold lists), **Activities & UDS**, **Modules**
   (inspect eboot.bin and modules, fake-sign modules), **Chunks / PlayGo**, **Keystone / NP**,
   **Artwork** gallery (all pics incl. DDS), File chunks view.

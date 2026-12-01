@@ -20,6 +20,9 @@ pub struct InnerBlock {
     pub uncompressed_length: i32,
     pub is_kraken: bool,
     pub is_zero_hole: bool,
+    /// One repeated byte, stored as bare one-symbol Kraken entropy halves (8 bytes per half at
+    /// `compressed_offset`). Sony's zero blocks take this form, but the byte can be any value.
+    pub is_fill: bool,
     pub is_alias: bool,
     pub source_block_index: i32,
     pub run_index: i32,
@@ -36,6 +39,7 @@ impl InnerBlock {
             uncompressed_length: len,
             is_kraken: false,
             is_zero_hole: true,
+            is_fill: false,
             is_alias: false,
             source_block_index: -1,
             run_index: -1,
@@ -363,6 +367,8 @@ fn walk_blocks_core(naps: &[u8], image_len: i64, native: bool) -> Result<Vec<Inn
             }
         }
         let kflags = if kraken { derive_kraken_flags(a.even, a.odd, ulen as i64 > CHUNK) } else { 0 };
+        // An 8-byte-half record is a one-byte fill, not a hole, when its halves are in the image.
+        let fill = zero && a.even == 1 && coff >= 0 && coff + clen as i64 <= image_len;
         out.push(InnerBlock {
             compressed_offset: coff,
             compressed_length: clen,
@@ -370,7 +376,8 @@ fn walk_blocks_core(naps: &[u8], image_len: i64, native: bool) -> Result<Vec<Inn
             uncompressed_offset: uoff,
             uncompressed_length: ulen,
             is_kraken: kraken,
-            is_zero_hole: zero,
+            is_zero_hole: zero && !fill,
+            is_fill: fill,
             is_alias: alias,
             source_block_index: src_idx,
             run_index: cur_run,
@@ -489,7 +496,7 @@ fn restore_pages(doc: &Layout, blocks: &[InnerBlock], walked_end: i64, declared_
         }
     }
     let starts_set: HashSet<i64> = starts.iter().copied().collect();
-    let holes: HashSet<i64> = list.iter().filter(|b| b.is_zero_hole).map(|b| b.uncompressed_offset).collect();
+    let holes: HashSet<i64> = list.iter().filter(|b| b.is_zero_hole || b.is_fill).map(|b| b.uncompressed_offset).collect();
     let mut last = 0u64;
     let n = if sparse { doc.file_offsets.len().saturating_sub(1) } else { doc.file_offsets.len() };
     for fo in &doc.file_offsets[..n] {
@@ -574,6 +581,8 @@ fn walk_sparse(naps: &[u8], image_len: i64) -> Result<Vec<InnerBlock>> {
             }
         }
         let kflags = if kraken { derive_kraken_flags(a.even, a.odd, ulen as i64 > CHUNK) } else { 0 };
+        // An 8-byte-half record is a one-byte fill, not a hole, when its halves are in the image.
+        let fill = zero && a.even == 1 && coff >= 0 && coff + clen as i64 <= image_len;
         out.push(InnerBlock {
             compressed_offset: coff,
             compressed_length: clen,
@@ -581,7 +590,8 @@ fn walk_sparse(naps: &[u8], image_len: i64) -> Result<Vec<InnerBlock>> {
             uncompressed_offset: uoff,
             uncompressed_length: ulen,
             is_kraken: kraken,
-            is_zero_hole: zero,
+            is_zero_hole: zero && !fill,
+            is_fill: fill,
             is_alias: alias,
             source_block_index: src,
             run_index: cur_run,
@@ -633,6 +643,9 @@ fn normalize(blocks: &[InnerBlock], i: usize) -> InnerBlock {
         return InnerBlock::zero(b.uncompressed_offset, b.uncompressed_length);
     }
     b.run_index = -1;
+    if b.is_fill {
+        return b;
+    }
     if !b.is_kraken {
         b.even_compressed_length = 0;
     }

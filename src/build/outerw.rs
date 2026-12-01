@@ -131,7 +131,7 @@ pub fn superblock_icv(sb: &[u8]) -> [u8; 32] {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_to_file(out: &File, out_off: u64, files: &[OuterFile], seed: &[u8; 16], xts: &AesXts, ts: i64, ns: u32, ctl: &BuildCtl) -> Result<OuterResult> {
+pub fn build_to_file(out: &File, out_off: u64, files: &[OuterFile], seed: &[u8; 16], xts: Option<&AesXts>, ts: i64, ns: u32, ctl: &BuildCtl) -> Result<OuterResult> {
     let nf = files.len();
     let mut first = vec![0usize; nf];
     let mut count = vec![0usize; nf];
@@ -162,7 +162,7 @@ pub fn build_to_file(out: &File, out_off: u64, files: &[OuterFile], seed: &[u8; 
     let mut digests = vec![0u8; total_blocks * 32];
 
     // data blocks
-    ctl.begin("Building and AES-XTS encrypting the outer PFS", (nb * BS) as u64);
+    ctl.begin(if xts.is_some() { "Building and AES-XTS encrypting the outer PFS" } else { "Building the outer PFS" }, (nb * BS) as u64);
     const BATCH: usize = 256;
     for (i, f) in files.iter().enumerate() {
         let r = f.src.open()?;
@@ -183,7 +183,9 @@ pub fn build_to_file(out: &File, out_off: u64, files: &[OuterFile], seed: &[u8; 
                 .enumerate()
                 .map(|(k, blk)| {
                     let h = sha3_256(blk);
-                    xts.encrypt_in_place(blk, (base + k) as u64 | sector_flag);
+                    if let Some(xts) = xts {
+                        xts.encrypt_in_place(blk, (base + k) as u64 | sector_flag);
+                    }
                     h
                 })
                 .collect();
@@ -302,7 +304,7 @@ pub fn build_to_file(out: &File, out_off: u64, files: &[OuterFile], seed: &[u8; 
 
     let wblock = |idx: usize, data: &[u8], encrypt: bool| -> Result<()> {
         let mut b = data.to_vec();
-        if encrypt {
+        if let (true, Some(xts)) = (encrypt, xts) {
             xts.encrypt_in_place(&mut b, idx as u64 | SIGNED);
         }
         out.write_all_at(&b, out_off + (idx * BS) as u64)?;

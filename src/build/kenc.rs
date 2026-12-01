@@ -124,25 +124,59 @@ fn ensure_inserted(d: &[u8], head: &mut [i32], prev: &mut [i32], next: &mut usiz
     }
 }
 
+/// Length of the common prefix of `d[a..]` and `d[b..]`, given that the first `start` bytes are
+/// already known to match, capped at `max`. Compares 8 bytes at a time.
+#[inline(always)]
+fn common_len(d: &[u8], a: usize, b: usize, start: usize, max: usize) -> usize {
+    let (x, y) = (&d[a..a + max], &d[b..b + max]);
+    let mut l = start;
+    while l + 8 <= max {
+        let v = u64::from_le_bytes(x[l..l + 8].try_into().unwrap()) ^ u64::from_le_bytes(y[l..l + 8].try_into().unwrap());
+        if v != 0 {
+            return l + (v.trailing_zeros() / 8) as usize;
+        }
+        l += 8;
+    }
+    while l < max && x[l] == y[l] {
+        l += 1;
+    }
+    l
+}
+
+/// Hash-chain search. Returns the longest match strictly longer than `min_len` (or (0, 0) when
+/// none is). With `min_len == 0` this is the plain longest-match search; the lazy evaluation
+/// passes the length it has to beat, which lets most candidates be rejected with one compare.
+/// Candidate order, chain limit and tie-breaking match the original encoder exactly.
 #[inline]
-fn find_match(d: &[u8], head: &[i32], prev: &[i32], pos: usize, limit: usize, max_chain: usize) -> (usize, usize) {
-    let mut best_len = 0usize;
+fn find_match(d: &[u8], head: &[i32], prev: &[i32], pos: usize, limit: usize, max_chain: usize, min_len: usize) -> (usize, usize) {
+    let mut best_len = min_len;
     let mut best_dist = 0usize;
     if limit < pos + MIN_MATCH {
         return (0, 0);
     }
     let avail = limit - pos;
+    if best_len >= avail {
+        return (0, 0);
+    }
     let mut cand = head[hash(d, pos)];
     let mut steps = 0;
     let first4 = u32::from_le_bytes([d[pos], d[pos + 1], d[pos + 2], d[pos + 3]]);
+    debug_assert!(limit <= d.len() && prev.len() >= d.len());
     while cand >= 0 && steps < max_chain {
         let c = cand as usize;
+        // Chain entries are never later than `pos` (ensure_inserted inserts below the position it
+        // is given; lazy evaluation can make that pos itself), so c <= pos and
+        // c + best_len <= pos + best_len < limit <= d.len().
+        debug_assert!(c <= pos && pos + best_len < limit);
         let dist = pos - c;
-        if dist >= SEED && u32::from_le_bytes([d[c], d[c + 1], d[c + 2], d[c + 3]]) == first4 {
-            let mut l = 4;
-            while l < avail && d[c + l] == d[pos + l] {
-                l += 1;
-            }
+        // A candidate can only beat best_len if it also matches at offset best_len.
+        // SAFETY: indices are in bounds per the invariants above (hot loop; skips bounds checks).
+        let (cb, pb) = unsafe { (*d.get_unchecked(c + best_len), *d.get_unchecked(pos + best_len)) };
+        if dist >= SEED
+            && (best_len < 4 || cb == pb)
+            && unsafe { (d.as_ptr().add(c) as *const u32).read_unaligned() } == first4
+        {
+            let l = common_len(d, c, pos, 4, avail);
             if l > best_len {
                 best_len = l;
                 best_dist = dist;
@@ -151,10 +185,11 @@ fn find_match(d: &[u8], head: &[i32], prev: &[i32], pos: usize, limit: usize, ma
                 }
             }
         }
-        cand = prev[c];
+        // SAFETY: c <= pos < d.len() <= prev.len().
+        cand = unsafe { *prev.get_unchecked(c) };
         steps += 1;
     }
-    (best_len, best_dist)
+    if best_dist == 0 { (0, 0) } else { (best_len, best_dist) }
 }
 
 fn encode_offset(dist: usize) -> (u8, u32, u32) {
@@ -194,7 +229,7 @@ fn encode_chunk(
     let mut pos = first;
     while pos < scan_end {
         ensure_inserted(data, head, prev, next, pos);
-        let (len, dist) = find_match(data, head, prev, pos, match_limit, effort.max_chain);
+        let (len, dist) = find_match(data, head, prev, pos, match_limit, effort.max_chain, 0);
         if len < MIN_MATCH {
             pos += 1;
             continue;
@@ -205,7 +240,7 @@ fn encode_chunk(
                 break;
             }
             ensure_inserted(data, head, prev, next, pos + k);
-            let (l2, _) = find_match(data, head, prev, pos + k, match_limit, effort.max_chain);
+            let (l2, _) = find_match(data, head, prev, pos + k, match_limit, effort.max_chain, len + k);
             if l2 > len + k {
                 defer = true;
                 break;
@@ -620,5 +655,75 @@ mod tests {
             *b = (i / 3000) as u8;
         }
         assert!(roundtrip(&z2, Effort::FAST));
+    }
+
+    /// The original byte-by-byte search, kept as the reference for `find_match`.
+    fn ref_find_match(d: &[u8], head: &[i32], prev: &[i32], pos: usize, limit: usize, max_chain: usize) -> (usize, usize) {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if limit < pos + MIN_MATCH {
+            return (0, 0);
+        }
+        let avail = limit - pos;
+        let mut cand = head[hash(d, pos)];
+        let mut steps = 0;
+        let first4 = u32::from_le_bytes([d[pos], d[pos + 1], d[pos + 2], d[pos + 3]]);
+        while cand >= 0 && steps < max_chain {
+            let c = cand as usize;
+            let dist = pos - c;
+            if dist >= SEED && u32::from_le_bytes([d[c], d[c + 1], d[c + 2], d[c + 3]]) == first4 {
+                let mut l = 4;
+                while l < avail && d[c + l] == d[pos + l] {
+                    l += 1;
+                }
+                if l > best_len {
+                    best_len = l;
+                    best_dist = dist;
+                    if l >= avail {
+                        break;
+                    }
+                }
+            }
+            cand = prev[c];
+            steps += 1;
+        }
+        (best_len, best_dist)
+    }
+
+    #[test]
+    fn find_match_matches_reference() {
+        let mut rnd = vec![0u8; 40000];
+        let mut x = 0x1234_5678u32;
+        for b in rnd.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = (x & 3) as u8; // small alphabet: many partial matches
+        }
+        let mut runs = vec![0u8; 40000];
+        for (i, b) in runs.iter_mut().enumerate() {
+            *b = ((i / 37) % 5) as u8;
+        }
+        for data in [sample(40000, 7), rnd, runs, vec![9u8; 20000]] {
+            let n = data.len();
+            let limit = n - LITERAL_TAIL;
+            for max_chain in [8usize, 128, 2048] {
+                let mut head = vec![-1i32; HASH_SIZE];
+                let mut prev = vec![0i32; n];
+                let mut next = 0usize;
+                for pos in SEED..n.saturating_sub(NO_MATCH_ZONE) {
+                    ensure_inserted(&data, &mut head, &mut prev, &mut next, pos);
+                    let r = ref_find_match(&data, &head, &prev, pos, limit, max_chain);
+                    let r = if r.0 < MIN_MATCH { (0, 0) } else { r };
+                    let got = find_match(&data, &head, &prev, pos, limit, max_chain, 0);
+                    let got = if got.0 < MIN_MATCH { (0, 0) } else { got };
+                    assert_eq!(got, r, "pos {pos} chain {max_chain}");
+                    for m in [4usize, 5, 9, 17, 300] {
+                        let (l2, _) = find_match(&data, &head, &prev, pos, limit, max_chain, m);
+                        assert_eq!(l2 > m, r.0 > m, "lazy pos {pos} chain {max_chain} min {m}");
+                    }
+                }
+            }
+        }
     }
 }

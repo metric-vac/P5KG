@@ -86,7 +86,34 @@ fn inner_blocks(inner: &InnerResult) -> Vec<M18> {
 }
 
 /// ProsperoNapsMeta.BuildMeta18WithMetadataEntry (stream variant used by the file-backed build).
-pub fn meta18(inner: &InnerResult, inner_image: &File, inner_image_size: u64, content_files: &[(String, i64)], pfs_image_size: i64, package_digest: &[u8; 32], superblock: &[u8]) -> Result<Vec<u8>> {
+/// SHA3-256 of every NAPS block of the inner image (the "ihsh" record of meta18). Independent of
+/// the package digest, so it runs in parallel with `hash_and_chunk_crc`.
+pub fn meta18_block_hashes(inner: &InnerResult, inner_image: &File) -> Result<Vec<[u8; 32]>> {
+    use rayon::prelude::*;
+    let blocks = inner_blocks(inner);
+    let img_len = inner_image.metadata()?.len();
+    let zero_hash = |n: u32| sha3_256(&vec![0u8; n as usize]);
+    blocks
+        .par_iter()
+        .map(|b| -> Result<[u8; 32]> {
+            if b.hole {
+                return Ok(zero_hash(b.ps));
+            }
+            let len = b.cs as i32;
+            if len <= 0 || b.co >= img_len {
+                return Ok(sha3_256(&[]));
+            }
+            let n = (len as u64).min(img_len - b.co);
+            sha3_file(inner_image, b.co, n)
+        })
+        .collect()
+}
+
+/// ProsperoNapsMeta.BuildMeta18WithMetadataEntry (stream variant used by the file-backed build).
+/// `block_hashes` comes from `meta18_block_hashes`.
+#[allow(clippy::too_many_arguments)]
+pub fn meta18(inner: &InnerResult, inner_image: &File, block_hashes: &[[u8; 32]], inner_image_size: u64, content_files: &[(String, i64)], pfs_image_size: i64, package_digest: &[u8; 32], superblock: &[u8]) -> Result<Vec<u8>> {
+    let _ = inner_image;
     let mut files: Vec<(String, i64)> = content_files.to_vec();
     files.push(("*PFSmetadata".into(), pfs_image_size));
     let blocks = inner_blocks(inner);
@@ -132,22 +159,17 @@ pub fn meta18(inner: &InnerResult, inner_image: &File, inner_image_size: u64, co
     }
     record(&mut out, "i2ob", &i2ob);
     record(&mut out, "i2op", &i2op);
-    let img_len = inner_image.metadata()?.len();
+    if block_hashes.len() != blocks.len() {
+        anyhow::bail!("internal error: meta18 block hash count mismatch");
+    }
     let mut ihsh = vec![0u8; blocks.len() * 48];
     for (i, b) in blocks.iter().enumerate() {
         let d = &mut ihsh[i * 48..i * 48 + 48];
         if b.hole {
             d[4..8].copy_from_slice(&b.ps.to_le_bytes());
-            d[8..40].copy_from_slice(&sha3_256(&vec![0u8; b.ps as usize]));
+            d[8..40].copy_from_slice(&block_hashes[i]);
         } else {
-            let len = b.cs as i32;
-            let h = if len <= 0 || b.co >= img_len {
-                sha3_256(&[])
-            } else {
-                let n = (len as u64).min(img_len - b.co) as usize;
-                sha3_file(inner_image, b.co, n as u64)?
-            };
-            d[8..40].copy_from_slice(&h);
+            d[8..40].copy_from_slice(&block_hashes[i]);
             d[40..48].copy_from_slice(&b.tail.to_le_bytes());
         }
     }
@@ -209,7 +231,7 @@ fn meta18_xts(input: &[u8]) -> Vec<u8> {
 fn sha3_file(f: &File, off: u64, len: u64) -> Result<[u8; 32]> {
     use sha3::Digest;
     let mut h = sha3::Sha3_256::new();
-    let mut buf = vec![0u8; 8 << 20];
+    let mut buf = vec![0u8; (len as usize).min(4 << 20)];
     let mut done = 0u64;
     while done < len {
         let n = ((len - done) as usize).min(buf.len());
@@ -286,25 +308,56 @@ pub fn write_zip(members: &[(String, Vec<u8>)]) -> Vec<u8> {
 /// SHA3-256 of the first `len` bytes of the package plus CRC32C of every 64 KiB chunk.
 pub fn hash_and_chunk_crc(f: &File, len: u64, ctl: &super::BuildCtl) -> Result<([u8; 32], Vec<u8>)> {
     use sha3::Digest;
+    use std::sync::mpsc::sync_channel;
     ctl.begin("Hashing the package for the SI segment", len);
-    let mut h = sha3::Sha3_256::new();
-    let mut crcs = Vec::with_capacity((len.div_ceil(65536) * 4) as usize);
-    let mut buf = vec![0u8; 16 << 20];
-    let mut done = 0u64;
-    while done < len {
-        if super::cancelled(ctl) {
-            anyhow::bail!("Cancelled");
-        }
-        let n = ((len - done) as usize).min(buf.len());
-        f.read_exact_at(&mut buf[..n], done)?;
-        h.update(&buf[..n]);
-        for c in buf[..n].chunks(65536) {
-            crcs.extend_from_slice(&crc32c::crc32c(c).to_le_bytes());
-        }
-        done += n as u64;
-        ctl.add(n as u64);
+    // SHA3 over the whole file is inherently sequential; keep that thread busy by reading and
+    // computing the per-64 KiB CRC32C on a second thread, with a few buffers in flight.
+    const BUF: usize = 8 << 20;
+    let (full_tx, full_rx) = sync_channel::<Result<(Vec<u8>, usize)>>(4);
+    let (free_tx, free_rx) = sync_channel::<Vec<u8>>(6);
+    for _ in 0..6 {
+        free_tx.send(vec![0u8; BUF]).unwrap();
     }
-    Ok((h.finalize().into(), crcs))
+    std::thread::scope(|s| -> Result<([u8; 32], Vec<u8>)> {
+        let reader = s.spawn(move || -> Vec<u8> {
+            let mut crcs = Vec::with_capacity((len.div_ceil(65536) * 4) as usize);
+            let mut done = 0u64;
+            while done < len {
+                let Ok(mut buf) = free_rx.recv() else { break };
+                let n = ((len - done) as usize).min(BUF);
+                if let Err(e) = f.read_exact_at(&mut buf[..n], done) {
+                    let _ = full_tx.send(Err(e.into()));
+                    break;
+                }
+                for c in buf[..n].chunks(65536) {
+                    crcs.extend_from_slice(&crc32c::crc32c(c).to_le_bytes());
+                }
+                done += n as u64;
+                if full_tx.send(Ok((buf, n))).is_err() {
+                    break;
+                }
+            }
+            crcs
+        });
+        let mut h = sha3::Sha3_256::new();
+        let mut done = 0u64;
+        while done < len {
+            if super::cancelled(ctl) {
+                drop(full_rx);
+                drop(free_tx);
+                let _ = reader.join();
+                anyhow::bail!("Cancelled");
+            }
+            let (buf, n) = full_rx.recv().map_err(|_| anyhow::anyhow!("package hashing stopped unexpectedly"))??;
+            h.update(&buf[..n]);
+            done += n as u64;
+            ctl.add(n as u64);
+            let _ = free_tx.send(buf);
+        }
+        drop(free_tx);
+        let crcs = reader.join().map_err(|_| anyhow::anyhow!("package hashing thread panicked"))?;
+        Ok((h.finalize().into(), crcs))
+    })
 }
 
 // ----------------------------------------------------------------- PlayGo

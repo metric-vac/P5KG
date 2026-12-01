@@ -114,9 +114,17 @@ enum Cmd {
         /// Override the content ID from param.json (FPKG)
         #[arg(long)]
         content_id: Option<String>,
-        /// 16-byte hex seed for a byte-reproducible FPKG
+        /// 16-byte hex seed for a byte-reproducible encrypted outer image (with --encrypt-outer)
         #[arg(long)]
         seed: Option<String>,
+        /// AES-XTS encrypt the outer image like Sony's own packages. The console refuses to
+        /// mount these (CE-100096-6); the default plaintext image is what it runs.
+        #[arg(long)]
+        encrypt_outer: bool,
+        /// Build the FPKG with P5KG's original writer instead of PS5Upload's pipeline (its
+        /// packages do not mount on the console; for comparison only)
+        #[arg(long)]
+        legacy_writer: bool,
         /// Do not convert raw ELF modules to fake-signed SELFs (FPKG)
         #[arg(long)]
         no_fake_sign: bool,
@@ -292,7 +300,7 @@ fn run(cli: &Cli) -> Result<u8> {
             Ok(if icv && keystone { 0 } else { 5 })
         }
         Cmd::Verify { package, pass } => verify(package, pass.get(), progress),
-        Cmd::Convert { source, output, to, compression, content_id, seed, no_fake_sign, force, pass } => {
+        Cmd::Convert { source, output, to, compression, content_id, seed, encrypt_outer, legacy_writer, no_fake_sign, force, pass } => {
             use ps5pkgtool::build::{BuildCtl, Compression, PkgOptions, convert};
             let target = match (to, output) {
                 (Some(t), _) => convert::Target::parse(t).ok_or_else(|| anyhow::anyhow!("Unknown target '{t}' (use fpkg, exfat or ffpkg)."))?,
@@ -317,6 +325,8 @@ fn run(cli: &Cli) -> Result<u8> {
                 content_id: content_id.clone(),
                 seed,
                 fake_sign: !no_fake_sign,
+                encrypt_outer: *encrypt_outer,
+                legacy_writer: *legacy_writer,
             };
             let quiet = cli.quiet;
             let ctl = BuildCtl::new(None, progress, Box::new(move |s: &str| if !quiet { eprintln!("{s}") }));
@@ -442,7 +452,7 @@ fn print_decoded(d: &inner::Decoded) -> Result<()> {
         println!("NAPS probe: {g}");
     }
     let b = d.blocks();
-    let stored = b.iter().filter(|x| !x.is_kraken && !x.is_zero_hole && !x.is_alias).count();
+    let stored = b.iter().filter(|x| !x.is_kraken && !x.is_zero_hole && !x.is_fill && !x.is_alias).count();
     let kr = b.iter().filter(|x| x.is_kraken).count();
     let zero = b.iter().filter(|x| x.is_zero_hole).count();
     let alias = b.iter().filter(|x| x.is_alias).count();

@@ -31,7 +31,9 @@ pub mod id {
     pub const PLAYGO_FICM: u32 = 8209;
 }
 
-const SYSTEM_MEDIA_IDS: [u32; 10] = [0x1006, 0x100d, 0x1200, 0x1220, 0x1240, 0x1280, 0x12a0, 0x12c0, 0x2040, 0x2060];
+/// The presentation entries the "system" general digest covers, in hashing order (PS5Upload's
+/// measurement on a Publishing Tools package; pic1.png / pic2.png are not CNT entries there).
+const SYSTEM_MEDIA_IDS: [u32; 8] = [0x100d, 0x1200, 0x1220, 0x1240, 0x1280, 0x12a0, 0x12c0, 0x2060];
 const PLAYGO_IDS: [u32; 3] = [0x1001, 0x2010, 0x2011];
 
 pub struct Entry {
@@ -65,14 +67,16 @@ pub fn flags1_for(id: u32) -> u32 {
 }
 
 /// ProsperoCntEntryPolicy.Resolve -> (flags1, flags2, include_name)
-pub fn policy(id: u32, rel: Option<&str>, drm: Option<&str>) -> (u32, u32, bool) {
+pub fn policy(id: u32, rel: Option<&str>, _drm: Option<&str>) -> (u32, u32, bool) {
     let prot = |k: u32, n: bool| (0x8000_0000u32, k << 12, n);
     match id {
         1 | 512 => (0x4000_0000, 0, false),
         16 | 32 | 128 | 256 => (0x6000_0000, 0, false),
-        1024 => prot(3, false),
-        1025 => prot(if drm.map(|d| d.eq_ignore_ascii_case("upgradable")).unwrap_or(false) { 4 } else { 2 }, false),
-        1026..=1028 | 1030..=1033 => prot(3, false),
+        // license.dat / license.info / nptitle.dat: protected and named, as in packages that
+        // launch (PS5Upload's, LibProsperoPkg's); license.info uses entry key 4.
+        1024 | 1026 => prot(3, true),
+        1025 => prot(4, true),
+        1027..=1028 | 1030..=1033 => prot(3, false),
         8192 => (0, 0, true),
         _ => {
             let nested = rel.map(|r| r.eq_ignore_ascii_case("npbind.dat") || r.to_ascii_lowercase().ends_with("/npbind.dat")).unwrap_or(false);
@@ -364,6 +368,7 @@ pub fn build_metadata(entries: &mut [Entry], p: &CntParams, pfs_len: i64, seed: 
     let content_digest = {
         let mut a = vec![0u8; 56];
         a[..36].copy_from_slice(&p.content_id.as_bytes()[..36]);
+        a[48..52].copy_from_slice(&super::launch::LICENSED_DRM_TYPE.to_be_bytes());
         a[52..56].copy_from_slice(&CONTENT_TYPE.to_be_bytes());
         a.extend_from_slice(pfs_digest);
         a.extend_from_slice(&[0u8; 32]);
@@ -460,7 +465,8 @@ fn write_header(cnt: &mut [u8], entries: &[Entry], p: &CntParams, h: &HeaderArgs
     s[40..48].copy_from_slice(&h.body_size.to_be_bytes());
     s[48..56].copy_from_slice(&h.mandatory_size.to_be_bytes());
     s[64..100].copy_from_slice(&p.content_id.as_bytes()[..36]);
-    s[112..116].copy_from_slice(&0u32.to_be_bytes());
+    // DRM type: a package carrying a debug license declares 0x10.
+    s[112..116].copy_from_slice(&super::launch::LICENSED_DRM_TYPE.to_be_bytes());
     s[116..120].copy_from_slice(&CONTENT_TYPE.to_be_bytes());
     s[120..124].copy_from_slice(&CONTENT_FLAGS.to_be_bytes());
     s[124..128].copy_from_slice(&(h.pfs_off as u32).to_be_bytes());
@@ -529,7 +535,8 @@ fn write_general_digests(cnt: &[u8], entries: &mut [Entry], game: &[u8; 32], con
     if let Some(h) = concat_hash(entries, &PLAYGO_IDS) {
         d[224..256].copy_from_slice(&h);
     }
-    d[416..448].copy_from_slice(game);
+    // "target" digest: slot 11 (0x180), as in packages that launch.
+    d[384..416].copy_from_slice(game);
     entries[gi].data = d;
 }
 

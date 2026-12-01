@@ -55,6 +55,27 @@ fn decode_rec(blocks: &[InnerBlock], idx: usize, src: &dyn InnerSource, inner_le
         out.fill(0);
         return Ok(());
     }
+    if b.is_fill {
+        let clen = b.compressed_length as usize;
+        let even = (b.even_compressed_length as usize).min(clen);
+        let mut raw = vec![0u8; clen];
+        src.read_inner(b.compressed_offset as u64, &mut raw)?;
+        use ps5upload_fpkg::kraken::{Half, decode_block};
+        let mut halves = vec![Half::Entropy(raw[..even].to_vec())];
+        if clen > even {
+            halves.push(Half::Entropy(raw[even..].to_vec()));
+        }
+        // A short tail block may carry full 128 KiB halves (Sony's all-zero half is one fixed
+        // 8-byte form): decode at the halves' own size and keep the block's bytes.
+        let data = decode_block(&halves, ulen)
+            .or_else(|_| decode_block(&halves, halves.len() * 0x20000))
+            .map_err(|e| anyhow!("fill block at logical 0x{:X}: {e}", b.uncompressed_offset))?;
+        if data.len() < ulen {
+            bail!("fill block at logical 0x{:X} is short", b.uncompressed_offset);
+        }
+        out.copy_from_slice(&data[..ulen]);
+        return Ok(());
+    }
     if b.is_alias {
         out.fill(0);
         let s = b.source_block_index;
