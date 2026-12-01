@@ -1245,7 +1245,13 @@ pub fn on_picked(app: &mut App, ctx: &egui::Context, purpose: Pick, paths: Vec<P
             app.start_task(label, Some(out.clone()), ctx, move |ctl| {
                 let jobs = work::extraction_jobs(&dec, sel.as_deref(), &out)?;
                 let n = extract::extract_files(&dec, &jobs, false, Some(ctl))?;
-                Ok(format!("{} files, {}", jobs.len(), human(n)))
+                // A package keeps param.json and the other sce_sys files in its CNT, not in the
+                // game image: add them so the folder is a complete game (convertible, loadable).
+                let sys = match (&sel, &pkg) {
+                    (None, Some(pkg)) => ps5pkgtool::build::tree::write_cnt_sce_sys(pkg, None, &out)?,
+                    _ => 0,
+                };
+                Ok(format!("{} files, {}", jobs.len() + sys, human(n)))
             });
         }
         Pick::ExtractFile(inner) => {

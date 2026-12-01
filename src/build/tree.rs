@@ -64,6 +64,19 @@ pub fn from_pkg(path: &Path, passcode: Option<&str>) -> Result<Vec<SrcFile>> {
         };
         out.push(SrcFile { path: rel, len: e.size as u64, src: Source::Pkg(dec.clone(), e.offset) });
     }
+    for (rel, d) in cnt_sce_sys(&pkg, passcode) {
+        if !out.iter().any(|f| f.path == rel) {
+            out.push(SrcFile::mem(&rel, d));
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// The CNT entries a dump of the installed game keeps in sce_sys (param.json, icons, trophies
+/// ...), as `sce_sys/...` paths with their bytes. Entries that fail to read are left out.
+pub fn cnt_sce_sys(pkg: &Package, passcode: Option<&str>) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     for e in &pkg.entries {
         if !wanted_cnt_entry(e.id) {
             continue;
@@ -76,14 +89,31 @@ pub fn from_pkg(path: &Path, passcode: Option<&str>) -> Result<Vec<SrcFile>> {
             continue;
         }
         let rel = if name.starts_with("sce_sys/") { name } else { format!("sce_sys/{name}") };
-        if out.iter().any(|f| f.path == rel) {
+        if out.iter().any(|(p, _)| *p == rel) {
             continue;
         }
-        match pkg.read_entry(e, passcode) {
-            Ok(d) => out.push(SrcFile::mem(&rel, d)),
-            Err(_) => continue,
+        if let Ok(d) = pkg.read_entry(e, passcode) {
+            out.push((rel, d));
         }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    out
+}
+
+/// Writes the package's CNT sce_sys entries into an extracted game folder `out`, so it holds
+/// sce_sys/param.json and the rest like a dump. Files the inner image already gave are kept.
+/// Returns the number of files written.
+pub fn write_cnt_sce_sys(pkg: &Package, passcode: Option<&str>, out: &Path) -> Result<usize> {
+    let mut n = 0;
+    for (rel, d) in cnt_sce_sys(pkg, passcode) {
+        let Some(dest) = crate::extract::dest_path(out, &rel, "")? else { continue };
+        if dest.exists() {
+            continue;
+        }
+        if let Some(par) = dest.parent() {
+            std::fs::create_dir_all(par).with_context(|| format!("creating {}", par.display()))?;
+        }
+        std::fs::write(&dest, d).with_context(|| format!("writing {}", dest.display()))?;
+        n += 1;
+    }
+    Ok(n)
 }

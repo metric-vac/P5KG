@@ -113,6 +113,11 @@ the original is listed in **Missing features** below, each with the C# class to 
   extraction and every conversion from a `.pkg` get the right bytes. P5KG 0.1.0 conversions from
   `.pkg` sources have zeros baked into such runs.
 - **v0.1.1** released with all of the above.
+- **2026-12-02, extract game + sce_sys:** extracting a whole package (GUI **Extract game**, CLI
+  `extract <pkg> <dir>`) also writes the CNT's sce_sys entries (`tree::write_cnt_sce_sys`, the
+  same set `tree::from_pkg` uses: param.json, icons, trophies, nptitle ...; files the inner image
+  already gave are kept), so the folder converts and loads like a dump.
+  Released as **v0.1.2**.
 
 ## Layout
 

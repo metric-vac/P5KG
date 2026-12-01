@@ -268,6 +268,14 @@ fn run(cli: &Cli) -> Result<u8> {
             } else {
                 println!("Extracted {} file(s) to {} ({})", jobs.len(), out.display(), human(n));
             }
+            // The whole game: add the CNT's sce_sys files (param.json, icons ...), which the
+            // package keeps outside the game image, so the folder is a complete dump.
+            if sel.is_none() {
+                let sys = ps5pkgtool::build::tree::write_cnt_sce_sys(&p, pass.get(), out)?;
+                if sys > 0 {
+                    println!("Added {sys} sce_sys file(s) from the package's system entries");
+                }
+            }
             report_speed(n, t);
             Ok(0)
         }

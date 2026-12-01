@@ -136,8 +136,9 @@ GNOME, KDE and most desktops already ship (package `xdg-desktop-portal` plus
    **Add folder** to add a whole folder of packages to the library.
 2. Select a game in the library to see its details. The tabs at the top switch between
    **Overview**, **Files**, **param.json** and **System entries**.
-3. **Extract game** writes the whole game to a folder you choose. In **Files** you can extract
-   single files or folders, or preview them.
+3. **Extract game** writes the whole game to a folder you choose, including `sce_sys/param.json`
+   and the other system files a package keeps in its system entries, so the folder is a
+   complete game. In **Files** you can extract single files or folders, or preview them.
 4. **Verify** checks the package's integrity and decodes every block.
 5. Long jobs appear in the **Activity** bar at the bottom with progress, speed, time left and a
    **Cancel** button.
@@ -168,9 +169,8 @@ Click **Convert game** in the top bar (or **Convert** on a selected package):
 **Things to know**
 
 - An FPKG needs `sce_sys/param.json`. Converting from a `.pkg` always works. A dump folder must
-  include `sce_sys/param.json`; the dialog warns you if it is missing. (`Extract game` only
-  extracts the game's file system, so add `param.json` from **System entries > Export
-  sce_sys** if you want to build a package from an extracted folder.)
+  include `sce_sys/param.json`; the dialog warns you if it is missing. A folder written by
+  **Extract game** (or `ps5pkgtool extract <pkg> <dir>`) already has it.
 - FPKGs are built with [PS5Upload](https://github.com/phantomptr/ps5upload)'s packaging
   pipeline (vendored in `vendor/`), which makes packages the console installs and launches:
   a plaintext outer image, a native block layout, a debug license and launch-safe `param.json`.
@@ -193,7 +193,7 @@ ps5pkgtool convert <source> [output] [options]   convert a dump folder, .pkg, .e
 ps5pkgtool info     <pkg>                  header, segments, param.json, NAPS map, inner PFS, PlayGo
 ps5pkgtool verify   <pkg>                  integrity checks + decode every block
 ps5pkgtool ls       <pkg> [--path sce_sys]  list files
-ps5pkgtool extract  <pkg> <outdir>         extract the whole game
+ps5pkgtool extract  <pkg> <outdir>         extract the whole game (with its sce_sys entries)
 ps5pkgtool extract  <pkg>:eboot.bin out.bin   one file      (also <pkg>:sce_module outdir for a folder)
 ps5pkgtool extract  <pkg> mount.img --mount   uncompressed inner PFS image
 ps5pkgtool entries  <pkg>                  list sce_sys (CNT) entries
