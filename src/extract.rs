@@ -18,6 +18,8 @@ use crate::outer::{BLOCK, OuterPfs};
 use crate::util::human;
 
 const UNIT_BYTES: i64 = 16 * 1024 * 1024;
+/// Output files a single extraction worker keeps open at once.
+const MAX_OPEN_PER_WORKER: usize = 16;
 
 /// External progress / cancellation handle (used by the GUI).
 #[derive(Clone, Default)]
@@ -199,6 +201,11 @@ pub fn extract_files(dec: &Decoded, jobs: &[ExtractJob], progress: bool, ctl: Op
                         continue;
                     }
                     if !zero {
+                        // Keep few handles open: games with thousands of small files would
+                        // otherwise exceed the open-file limit (often 1024 for desktop apps).
+                        if handles.len() >= MAX_OPEN_PER_WORKER && !handles.contains_key(&fi) {
+                            handles.clear();
+                        }
                         let f = match handles.entry(fi) {
                             std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
                             std::collections::hash_map::Entry::Vacant(v) => {
@@ -207,6 +214,9 @@ pub fn extract_files(dec: &Decoded, jobs: &[ExtractJob], progress: bool, ctl: Op
                             }
                         };
                         f.write_all_at(&buf[(s - bstart) as usize..(t - bstart) as usize], (s - e.offset) as u64)?;
+                        if t == e.offset + e.size {
+                            handles.remove(&fi);
+                        }
                     }
                     prog.add((t - s) as u64);
                 }
