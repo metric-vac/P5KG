@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=P5KG
+GenericName=PS5 Package Tool
+Comment=Inspect, extract and convert PS5 packages and game images
+Exec=ps5pkgtool-gui %F
+Icon=ps5pkgtool
+Terminal=false
+Categories=Utility;Archiving;
+MimeType=application/x-ps5-pkg;
+Keywords=PS5;PKG;FPKG;PlayStation;extract;
+StartupWMClass=ps5pkgtool
