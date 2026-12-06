@@ -130,7 +130,7 @@ the original is listed in **Missing features** below, each with the C# class to 
   work of Fast for ~4% smaller packages (Fast is PS5Upload's own lazy level, same stream writer).
   `-j/--threads` now caps the pipeline too (`workshop::set_thread_cap`).
   At the user's request **Fast is now the default** (CLI, GUI dialog, `PkgOptions`); Balanced
-  keeps the original builder's settings. A Fast-built package has not been tried on hardware yet.
+  keeps the original builder's settings. A Nine Sols package built with v0.2.0 at Fast installs and launches on the user's PS5 (2026-12-06).
   `docs/screenshots/convert.png` was retaken from a neutral "Demo Game" package (`/tmp/p5kg-demo`).
   Released as **v0.2.0**; the repo was made public then (2026-12-06).
 
