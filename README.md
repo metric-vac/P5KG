@@ -11,9 +11,9 @@ command line (`ps5pkgtool`). Both are single self-contained programs.
 > **This is not software for obtaining free PS5 games.** It works with packages and dumps you
 > already have. Retail packages stay encrypted (console keys are not available).
 
-> **Experimental.** Packages and images made by P5KG pass the original tool's verifiers and
-> `fsck`, but they have not been tested on a jailbroken PS5. Keep backups and use the output at
-> your own risk.
+> **Still young.** FPKGs converted by P5KG install and launch on a jailbroken PS5 (tested with
+> Nine Sols and Sifu). `.ffpkg` and `.exfat` images pass the original tool's verifiers and `fsck`
+> but have not been tried on a console yet. Keep backups and use the output at your own risk.
 
 ![Overview](docs/screenshots/overview.png)
 
