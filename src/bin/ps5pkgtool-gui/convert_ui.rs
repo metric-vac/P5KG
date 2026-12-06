@@ -29,7 +29,7 @@ pub struct ConvertDialog {
 
 impl ConvertDialog {
     pub fn new(source: Option<PathBuf>) -> ConvertDialog {
-        ConvertDialog { source, kind: Kind::Fpkg, compression: Compression::Balanced, ffpkg: true, exfat: false, out_dir: None, error: None }
+        ConvertDialog { source, kind: Kind::Fpkg, compression: Compression::Fast, ffpkg: true, exfat: false, out_dir: None, error: None }
     }
 
     fn targets(&self) -> Vec<Target> {
@@ -166,8 +166,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                     ui.label(RichText::new("Compression").color(p.muted).small());
                     let opts = [
-                        (Compression::Fast, "Fast", "Quickest build, slightly larger package"),
-                        (Compression::Balanced, "Balanced (recommended)", "Good size at good speed"),
+                        (Compression::Fast, "Fast (recommended)", "Quickest build; the package is a few percent larger"),
+                        (Compression::Balanced, "Balanced", "A few percent smaller, about 4x slower"),
                         (Compression::Smallest, "Smallest", "Deepest search, slowest build"),
                         (Compression::Stored, "Stored", "No compression: the package is the game's own size"),
                     ];

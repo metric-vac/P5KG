@@ -108,8 +108,8 @@ enum Cmd {
         /// Target format: fpkg, exfat or ffpkg
         #[arg(long)]
         to: Option<String>,
-        /// FPKG compression: fast, balanced (recommended), smallest, or stored (game's own size)
-        #[arg(long, default_value = "balanced")]
+        /// FPKG compression: fast (recommended), balanced, smallest, or stored (game's own size)
+        #[arg(long, default_value = "fast")]
         compression: String,
         /// Override the content ID from param.json (FPKG)
         #[arg(long)]
@@ -154,6 +154,8 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(n) = cli.threads {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(n.max(1)).build_global();
+        // The FPKG pipeline (vendored PS5Upload) runs its own threads; cap them too.
+        ps5upload_fpkg::workshop::set_thread_cap(n.max(1));
     }
     match run(&cli) {
         Ok(code) => ExitCode::from(code),

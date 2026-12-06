@@ -779,6 +779,19 @@ fn build_mode(
                 .open(&partial)
                 .map_err(|e| crate::Error::Format(crate::finish::write_error(&partial, &e)))?;
             leftover.0 = Some(partial.clone());
+            // P5KG: the reads the encoder threads may make themselves, straight from the source
+            // tree. What `read_range` below serves from memory or repairs stays on it.
+            let shared = tree.shared_reader().map(|r| {
+                let serial: std::collections::HashSet<String> = generated
+                    .keys()
+                    .chain(repairs.keys())
+                    .cloned()
+                    .chain(["sce_sys/param.json".to_string()])
+                    .collect();
+                let listed: std::collections::HashSet<String> =
+                    sizes.keys().map(|k| k.to_string()).collect();
+                r.except(move |p| serial.contains(p) || !listed.contains(p))
+            });
             let mut read_range = |path: &str, offset: u64, len: usize| -> Result<Vec<u8>> {
                 if !sizes.contains_key(path) {
                     return format_err(format!(
@@ -845,6 +858,7 @@ fn build_mode(
                 extras,
                 playgo_chunks: request.playgo_chunks,
                 kraken_spool: request.kraken.then(|| spool_for(&partial)),
+                shared,
                 level: request.level,
                 metadata_codec: request.metadata_codec,
                 size_check: Some(&size_check),

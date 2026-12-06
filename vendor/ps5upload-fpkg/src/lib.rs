@@ -41,6 +41,7 @@ pub mod inner;
 pub mod keys;
 pub mod kraken;
 pub mod kraken_image;
+pub mod par;
 pub mod license;
 pub mod lih;
 pub mod module_case;

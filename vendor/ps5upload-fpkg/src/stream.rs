@@ -10,7 +10,7 @@
 //! digests) — never by the size of the game.
 
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::AtomicBool;
 
 use crate::cnt_write::{self, CntParams};
@@ -55,6 +55,9 @@ pub struct StreamRequest<'a> {
     /// package's bytes (the container's own entries estimated) and the layout index's. An
     /// error stops the build there.
     pub size_check: Option<&'a dyn Fn(u64, u64) -> Result<()>>,
+    /// P5KG: source reads the encoder threads may make themselves (see
+    /// [`crate::source::SharedRead`]); `None` reads every block on the calling thread.
+    pub shared: Option<crate::source::SharedRead>,
 }
 
 /// How a build reports itself: phase names, and bytes written of the mount image.
@@ -111,7 +114,12 @@ impl FileDigester {
         }
     }
 
-    fn finish(mut self) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
+    /// P5KG: [`Self::block`] for a block that holds no file spans, its digest taken already.
+    fn push_block(&mut self, digest: [u8; 32]) {
+        self.blocks.push(digest);
+    }
+
+        fn finish(mut self) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
         if let Some((previous, hasher)) = self.open.take() {
             self.files[previous] = hasher.finish();
         }
@@ -172,6 +180,9 @@ fn spool_base(spool: &KrakenSpool) -> u64 {
     }
 }
 
+/// P5KG: 64 KiB blocks of the compressed image digested per batch in the write stage (32 MiB).
+const WRITE_BATCH: u64 = 512;
+
 fn cancelled() -> crate::Error {
     crate::Error::Format("the build was cancelled".to_string())
 }
@@ -210,6 +221,7 @@ pub fn write_package(
                 &metadata,
                 &keystone,
                 read,
+                request.shared.as_ref(),
                 spool_file(out, where_to)?,
                 spool_base(where_to),
                 threads,
@@ -288,7 +300,63 @@ pub fn write_package(
     let mut file_digests = FileDigester::new(files.len());
     let mut block = vec![0u8; BLOCK as usize];
     let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(8);
-    for index in 0..inner_blocks {
+    // P5KG: the compressed image is read back in batches whose blocks are digested (and
+    // encrypted and checksummed) on every thread: the same values, recorded in the same order,
+    // as the one-block loop below, which stays for the uncompressed layout.
+    if let Some(spool) = spool.as_mut() {
+        let threads = crate::workshop::workshop_threads().max(1);
+        let mut batch = vec![0u8; (WRITE_BATCH * BLOCK) as usize];
+        let mut index = 0u64;
+        while index < inner_blocks {
+            if crate::workshop::checkpoint(cancel) {
+                return Err(cancelled());
+            }
+            let n = (inner_blocks - index).min(WRITE_BATCH);
+            let buf = &mut batch[..(n * BLOCK) as usize];
+            spool.seek(SeekFrom::Start(spool_at + index * BLOCK))?;
+            spool.read_exact(buf)?;
+            // Each block: its digest (of the plaintext), then its encryption when the image
+            // has keys (by its absolute index), then the CRC of what is stored.
+            let mut sums = vec![([0u8; 32], 0u32); n as usize];
+            let per = (n as usize).div_ceil(threads);
+            std::thread::scope(|s| {
+                for (c, (blocks, sums)) in buf
+                    .chunks_mut(per * BLOCK as usize)
+                    .zip(sums.chunks_mut(per))
+                    .enumerate()
+                {
+                    let xts = &xts;
+                    let first = index + (c * per) as u64;
+                    s.spawn(move || {
+                        for (k, (b, sum)) in blocks
+                            .chunks_mut(BLOCK as usize)
+                            .zip(sums.iter_mut())
+                            .enumerate()
+                        {
+                            sum.0 = crate::crypto::sha3(b);
+                            if let Some(xts) = xts {
+                                xts.encrypt(first + k as u64, b);
+                            }
+                            sum.1 = crc32c(b);
+                        }
+                    });
+                }
+            });
+            for (k, (digest, crc)) in sums.iter().enumerate() {
+                let at = index + k as u64;
+                file_digests.push_block(*digest);
+                digests[at as usize] = *digest;
+                crcs[1 + at as usize] = *crc;
+            }
+            if !(in_place && xts.is_none()) {
+                out.seek(SeekFrom::Start(BLOCK + index * BLOCK))?;
+                out.write_all(buf)?;
+            }
+            index += n;
+            (progress.bytes)(((index + 1) * BLOCK).min(outer_size), outer_size);
+        }
+    }
+    for index in (if spool.is_some() { inner_blocks } else { 0 })..inner_blocks {
         if crate::workshop::checkpoint(cancel) {
             return Err(cancelled());
         }

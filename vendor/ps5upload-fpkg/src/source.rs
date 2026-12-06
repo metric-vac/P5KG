@@ -11,6 +11,48 @@ pub struct SourceFile {
     pub size: u64,
 }
 
+/// P5KG: range reads any number of threads may make at once, for the bulk reads of a build
+/// (`kraken_image::compress` reads its blocks on the encoder threads and hashes files on their
+/// own threads with one). `handles` says which paths it serves with exactly the bytes
+/// [`SourceTree::read_range`] gives; every other path stays on the serial reader.
+#[derive(Clone)]
+pub struct SharedRead {
+    handles: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    read: std::sync::Arc<dyn Fn(&str, u64, usize) -> Result<Vec<u8>> + Send + Sync>,
+}
+
+impl SharedRead {
+    pub fn new(
+        handles: impl Fn(&str) -> bool + Send + Sync + 'static,
+        read: impl Fn(&str, u64, usize) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            handles: std::sync::Arc::new(handles),
+            read: std::sync::Arc::new(read),
+        }
+    }
+
+    /// Whether `path` is read here.
+    pub fn handles(&self, path: &str) -> bool {
+        (self.handles)(path)
+    }
+
+    /// Up to `len` bytes of `path` at `offset`, as [`SourceTree::read_range`] gives them.
+    pub fn read(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        (self.read)(path, offset, len)
+    }
+
+    /// The same reader with the paths `skip` names left to the serial reader (a wrapper that
+    /// changes those files' bytes).
+    pub fn except(self, skip: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        let handles = self.handles;
+        Self {
+            handles: std::sync::Arc::new(move |p: &str| !skip(p) && handles(p)),
+            read: self.read,
+        }
+    }
+}
+
 /// The most a `param.json` or `param.sfo` may be to be read whole. Real ones are a few KiB.
 pub const MAX_PARAM_BYTES: u64 = 4 << 20;
 /// The most one piece of artwork or sound the container carries (`icon0.png`, `pic0.png`,
@@ -106,6 +148,13 @@ pub trait SourceTree: Send {
     /// two decoders. A read after it starts over. Nothing for most sources; a tree that wraps
     /// another passes it on.
     fn release(&mut self) {}
+
+    /// P5KG: a reader the build may call from many threads at once (see [`SharedRead`]).
+    /// `None`, the default, keeps every read on this tree's own serial reader. A tree that
+    /// wraps another passes the inner one's on, less the paths it changes.
+    fn shared_reader(&self) -> Option<SharedRead> {
+        None
+    }
 }
 
 /// How often [`SourceTree::read_heads`] reports progress (and can be stopped).
@@ -258,6 +307,123 @@ impl SourceTree for FolderSource {
     fn describe(&self) -> String {
         format!("folder {}", self.root.display())
     }
+
+    fn shared_reader(&self) -> Option<SharedRead> {
+        let root = self.root.clone();
+        let paths: std::collections::HashSet<String> =
+            self.files.iter().map(|f| f.path.clone()).collect();
+        Some(SharedRead::new(
+            move |p| paths.contains(p),
+            move |p, offset, len| read_folder_range(&root, p, offset, len),
+        ))
+    }
+}
+
+/// P5KG: an image source opened from a path, with a [`SourceTree::shared_reader`] that reads
+/// through a pool of further copies of it opened from the same path (an image reader seeks and
+/// caches, so each thread needs its own; opening one is a few tens of ms). Everything else is
+/// the first copy's.
+struct Pooled {
+    inner: Box<dyn SourceTree>,
+    path: PathBuf,
+    pool: std::sync::Arc<Pool>,
+}
+
+/// The most copies of an image a [`Pooled`] source opens: each holds the image's tables (a
+/// package's are tens of MiB), and a few already read faster than the encoders consume.
+const POOL_MAX: usize = 6;
+
+/// Idle copies, and how many exist in all (idle or lent out).
+#[derive(Default)]
+struct Pool {
+    state: std::sync::Mutex<(Vec<Box<dyn SourceTree>>, usize)>,
+    freed: std::sync::Condvar,
+}
+
+impl Pool {
+    /// An idle copy, a new one while under [`POOL_MAX`], or else the next one handed back.
+    fn take(&self, path: &Path) -> Result<Box<dyn SourceTree>> {
+        let mut st = self.state.lock().map_err(|_| Error::Format("source pool".into()))?;
+        loop {
+            if let Some(t) = st.0.pop() {
+                return Ok(t);
+            }
+            if st.1 < POOL_MAX {
+                st.1 += 1;
+                drop(st);
+                return open_plain(path).inspect_err(|_| {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.1 -= 1;
+                    }
+                });
+            }
+            st = self.freed.wait(st).map_err(|_| Error::Format("source pool".into()))?;
+        }
+    }
+
+    fn give(&self, tree: Box<dyn SourceTree>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.0.push(tree);
+        }
+        self.freed.notify_one();
+    }
+
+    /// Drops the idle copies (see [`SourceTree::release`]).
+    fn clear(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            let idle = st.0.len();
+            st.0.clear();
+            st.1 -= idle;
+        }
+    }
+}
+
+impl SourceTree for Pooled {
+    fn files(&self) -> &[SourceFile] {
+        self.inner.files()
+    }
+    fn read(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.inner.read(path)
+    }
+    fn read_range(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.inner.read_range(path, offset, len)
+    }
+    fn empty_dirs(&self) -> &[String] {
+        self.inner.empty_dirs()
+    }
+    fn read_heads(
+        &mut self,
+        paths: &[String],
+        len: usize,
+        progress: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.inner.read_heads(paths, len, progress)
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn notes(&self) -> Vec<String> {
+        self.inner.notes()
+    }
+    fn release(&mut self) {
+        self.inner.release();
+        self.pool.clear();
+    }
+    fn shared_reader(&self) -> Option<SharedRead> {
+        let pool = std::sync::Arc::clone(&self.pool);
+        let path = self.path.clone();
+        let paths: std::collections::HashSet<String> =
+            self.inner.files().iter().map(|f| f.path.clone()).collect();
+        Some(SharedRead::new(
+            move |p| paths.contains(p),
+            move |p, offset, len| {
+                let mut tree = pool.take(&path)?;
+                let r = tree.read_range(p, offset, len);
+                pool.give(tree);
+                r
+            },
+        ))
+    }
 }
 
 /// Open whatever `path` names as a source tree.
@@ -268,6 +434,16 @@ pub fn open(path: &Path) -> Result<Box<dyn SourceTree>> {
     if path.is_dir() {
         return Ok(Box::new(FolderSource::open(path)?));
     }
+    // P5KG: an image is read through a pool of copies on many threads (see `Pooled`).
+    Ok(Box::new(Pooled {
+        inner: open_plain(path)?,
+        path: path.to_path_buf(),
+        pool: Default::default(),
+    }))
+}
+
+/// [`open`] for an image file, without the pool.
+fn open_plain(path: &Path) -> Result<Box<dyn SourceTree>> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

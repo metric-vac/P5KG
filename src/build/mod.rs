@@ -34,9 +34,10 @@ use source::SrcFile;
 pub enum Compression {
     /// No compression: the package holds the game's own bytes (largest, fastest).
     Stored,
-    /// Kraken with a shallow match search.
+    /// Kraken with a lazy parse: the default, about 4x quicker than Balanced for packages about
+    /// 4% larger.
     Fast,
-    /// Kraken with the original builder's settings (recommended).
+    /// Kraken with an optimal parse (the original builder's settings).
     Balanced,
     /// Kraken with a deep search and lazy matching (slowest, smallest).
     Smallest,
@@ -69,8 +70,8 @@ impl Compression {
     pub fn parse(s: &str) -> Option<Compression> {
         Some(match s.to_ascii_lowercase().as_str() {
             "stored" | "none" | "store" => Compression::Stored,
-            "fast" => Compression::Fast,
-            "balanced" | "default" => Compression::Balanced,
+            "fast" | "default" => Compression::Fast,
+            "balanced" => Compression::Balanced,
             "smallest" | "best" | "max" => Compression::Smallest,
             _ => return None,
         })
@@ -101,7 +102,7 @@ pub const PLAINTEXT_MARKER: [u8; 16] = *b"PPRPLAIN-NOAUTH!";
 
 impl Default for PkgOptions {
     fn default() -> Self {
-        PkgOptions { compression: Compression::Balanced, passcode: crate::crypto::DEFAULT_PASSCODE.to_string(), content_id: None, seed: None, fake_sign: true, encrypt_outer: false, legacy_writer: false }
+        PkgOptions { compression: Compression::Fast, passcode: crate::crypto::DEFAULT_PASSCODE.to_string(), content_id: None, seed: None, fake_sign: true, encrypt_outer: false, legacy_writer: false }
     }
 }
 

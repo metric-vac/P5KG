@@ -328,6 +328,11 @@ impl Level {
     }
 }
 
+#[inline(always)]
+fn read_u32(buf: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
+}
+
 /// How many bytes at `buf[i..limit]` repeat those at `buf[c..]` (`c < i`).
 fn match_len(buf: &[u8], c: usize, i: usize, limit: usize) -> usize {
     let mut l = 0;
@@ -366,14 +371,38 @@ struct Matcher {
     head: Vec<i32>,
     prev: Vec<i32>,
     chain: usize,
+    /// P5KG: positions are inserted in order from 0; this is the next one.
+    filled: usize,
+}
+
+thread_local! {
+    /// P5KG: a thread's hash tables, kept between blocks instead of allocated (and zeroed) for
+    /// each one.
+    static TABLES: std::cell::Cell<Option<(Vec<i32>, Vec<i32>)>> = const { std::cell::Cell::new(None) };
 }
 
 impl Matcher {
     fn new(len: usize, level: Level) -> Self {
+        let (mut head, mut prev) = TABLES.take().unwrap_or_default();
+        head.clear();
+        head.resize(1 << HASH_BITS, -1);
+        // P5KG: `prev` keeps what an earlier block left: an entry is only read for a position
+        // the chain reached, which `insert` wrote first.
+        if prev.len() < len {
+            prev.resize(len, -1);
+        }
         Self {
-            head: vec![-1; 1 << HASH_BITS],
-            prev: vec![-1; len],
+            head,
+            prev,
             chain: level.chain(),
+            filled: 0,
+        }
+    }
+
+    /// P5KG: insert the positions not inserted yet, up to `end`.
+    fn fill_to(&mut self, buf: &[u8], end: usize) {
+        for i in self.filled..end {
+            self.insert(buf, i);
         }
     }
 
@@ -383,6 +412,8 @@ impl Matcher {
     }
 
     fn insert(&mut self, buf: &[u8], i: usize) {
+        debug_assert_eq!(i, self.filled, "positions are inserted in order");
+        self.filled = i + 1;
         if i + 4 <= buf.len() {
             let h = Self::hash(buf, i);
             self.prev[i] = self.head[h];
@@ -406,7 +437,14 @@ impl Matcher {
             }
             // A candidate can only win if it matches one byte past the best so far.
             let probe = best.0.min(limit - i - 1);
-            if dist >= MIN_DISTANCE && buf[c + probe] == buf[i + probe] {
+            // P5KG: and so the three before it too (all within the best so far), which rejects
+            // more losers with one compare and keeps every winner.
+            let agrees = if probe >= 3 {
+                read_u32(buf, c + probe - 3) == read_u32(buf, i + probe - 3)
+            } else {
+                buf[c + probe] == buf[i + probe]
+            };
+            if dist >= MIN_DISTANCE && agrees {
                 let l = match_len(buf, c, i, limit);
                 if l > best.0 {
                     best = (l, dist);
@@ -436,7 +474,10 @@ impl Matcher {
                 break;
             }
             let probe = longest.min(limit - i - 1);
-            if dist >= MIN_DISTANCE && buf[c + probe] == buf[i + probe] {
+            // P5KG: a longer match agrees on the four bytes ending at `probe` (probe >= 3 here,
+            // as `longest` starts at MIN_MATCH - 1 and `i + 4 <= limit`), so comparing them
+            // rejects the same winners' rivals sooner and keeps every winner.
+            if dist >= MIN_DISTANCE && read_u32(buf, c + probe - 3) == read_u32(buf, i + probe - 3) {
                 let l = match_len(buf, c, i, limit);
                 if l > longest {
                     longest = l;
@@ -449,6 +490,12 @@ impl Matcher {
             cand = self.prev[c];
             depth += 1;
         }
+    }
+}
+
+impl Drop for Matcher {
+    fn drop(&mut self) {
+        TABLES.set(Some((std::mem::take(&mut self.head), std::mem::take(&mut self.prev))));
     }
 }
 
@@ -710,13 +757,24 @@ fn priced_lengths(lo: usize, l: usize) -> impl Iterator<Item = usize> {
     (lo..short_end).chain((l >= lo).then_some(l).filter(|&l| l >= short_end))
 }
 
+/// [`priced_lengths`] as a range and a flag: the lengths `lo..short_end`, then `l` itself when
+/// `whole`. (P5KG: plain loops over these run faster than the chained iterator.)
+#[inline(always)]
+fn priced_span(lo: usize, l: usize) -> (usize, bool) {
+    let short_end = if l >= NICE_LEN {
+        lo
+    } else {
+        l.min(SHORT_CUTS) + 1
+    };
+    (short_end, l >= lo && l >= short_end)
+}
+
 /// Match lengths below this are each priced; longer matches only whole.
 const SHORT_CUTS: usize = 18;
 
 /// One position of the optimal parse: the cheapest way found to reach it.
 #[derive(Clone, Copy)]
 struct Node {
-    cost: f32,
     /// The match that ends here (`len` 0 for a literal), from `at − len`.
     len: u32,
     dist: u32,
@@ -767,10 +825,14 @@ fn parse_optimal(
     cands: &(Vec<u32>, Vec<(u32, u32)>),
     costs: &Costs,
 ) -> Vec<Cmd> {
+    // P5KG: the same parse as PS5Upload's, laid out for speed (identical output, see
+    // `parse_optimal_matches_reference`). The costs sit in their own array, which the relaxations
+    // scan, and the rest of a node is written only when its cost improves; the run's share of a
+    // match's price is looked up once per position; every float sum keeps its original order.
     let n = end - from;
+    let mut cost = vec![f32::INFINITY; n + 1];
     let mut nodes = vec![
         Node {
-            cost: f32::INFINITY,
             len: 0,
             dist: 0,
             recent: [8; 3],
@@ -778,20 +840,22 @@ fn parse_optimal(
         };
         n + 1
     ];
-    nodes[0].cost = 0.0;
+    cost[0] = 0.0;
+    let (starts, all) = cands;
     let mut skip_until = 0;
     for i in 0..n {
         let p = from + i;
         let node = nodes[i];
+        let node_cost = cost[i];
         let byte = if costs.delta {
             buf[p].wrapping_sub(buf[p - node.recent[0] as usize])
         } else {
             buf[p]
         };
-        let lit = node.cost + costs.lit[byte as usize];
-        if lit < nodes[i + 1].cost {
+        let lit = node_cost + costs.lit[byte as usize];
+        if lit < cost[i + 1] {
+            cost[i + 1] = lit;
             nodes[i + 1] = Node {
-                cost: lit,
                 len: 0,
                 dist: 0,
                 recent: node.recent,
@@ -803,12 +867,28 @@ fn parse_optimal(
         if p + 2 > end || p < skip_until {
             continue;
         }
-        let relax = |nodes: &mut [Node], len: usize, dist: usize, bits: f32, recent: [u32; 3]| {
-            let c = node.cost + bits;
-            let at = &mut nodes[i + len];
-            if c < at.cost {
-                *at = Node {
-                    cost: c,
+        let run = node.run as usize;
+        let lit_code = run.min(3);
+        let run_bits = (run >= 3).then(|| costs.len_value(run - 3));
+        // `Costs::matched(run, len, kind)` with the run's part looked up already.
+        let matched = |len: usize, kind: usize| -> f32 {
+            let len_code = (len - 2).min(15);
+            let mut bits = costs.cmd[kind << 6 | len_code << 2 | lit_code];
+            if let Some(r) = run_bits {
+                bits += r;
+            }
+            if len_code == 15 {
+                bits += costs.len_value(len - 17);
+            }
+            bits
+        };
+        // Only the window the matches here can reach, so the relaxations index without checks.
+        let reach = &mut cost[i..];
+        let mut relax = |len: usize, dist: usize, bits: f32, recent: [u32; 3]| {
+            let c = node_cost + bits;
+            if c < reach[len] {
+                reach[len] = c;
+                nodes[i + len] = Node {
                     len: len as u32,
                     dist: dist as u32,
                     recent,
@@ -816,7 +896,6 @@ fn parse_optimal(
                 };
             }
         };
-        let run = node.run as usize;
         // Recent distances: no offset to send, so every length from 2 is worth pricing.
         for (kind, &d) in node.recent.iter().enumerate() {
             let d = d as usize;
@@ -833,13 +912,16 @@ fn parse_optimal(
             let mut recent = node.recent.map(|r| r as usize);
             remember(&mut recent, d);
             let recent = recent.map(|r| r as u32);
-            for len in priced_lengths(2, l) {
-                relax(&mut nodes, len, d, costs.matched(run, len, kind), recent);
+            let (short_end, whole) = priced_span(2, l);
+            for len in 2..short_end {
+                relax(len, d, matched(len, kind), recent);
+            }
+            if whole {
+                relax(l, d, matched(l, kind), recent);
             }
         }
         // New distances. The chain's candidates grow longer as they grow farther, so each length
         // is priced only with the nearest candidate that reaches it: the cheapest offset.
-        let (starts, all) = cands;
         let mut next_len = MIN_MATCH;
         for &(l, d) in &all[starts[i] as usize..starts[i + 1] as usize] {
             let (l, d) = (l as usize, d as usize);
@@ -853,14 +935,12 @@ fn parse_optimal(
             let (code, _, nbits) = traditional_offset(d);
             let offset_bits = costs.offs[code as usize] + nbits as f32;
             let recent = [d as u32, node.recent[0], node.recent[1]];
-            for len in priced_lengths(next_len, l) {
-                relax(
-                    &mut nodes,
-                    len,
-                    d,
-                    costs.matched(run, len, 3) + offset_bits,
-                    recent,
-                );
+            let (short_end, whole) = priced_span(next_len, l);
+            for len in next_len..short_end {
+                relax(len, d, matched(len, 3) + offset_bits, recent);
+            }
+            if whole {
+                relax(l, d, matched(l, 3) + offset_bits, recent);
             }
             next_len = next_len.max(l + 1);
         }
@@ -1081,10 +1161,9 @@ pub fn encode_block_at(block: &[u8], level: Level) -> Vec<Half> {
     )];
     if block.len() > HALF {
         // The odd half may reach back into the even half, so its matcher starts out knowing it.
-        m = Matcher::new(block.len(), level);
-        for i in 0..even_end {
-            m.insert(block, i);
-        }
+        // P5KG: the even half's matcher, topped up to its end: its positions went in from 0 in
+        // order, so it holds exactly what a new matcher fed 0..even_end would.
+        m.fill_to(block, even_end);
         halves.push(Half::from_encoded(
             encode_half(block, HALF, block.len(), false, &mut m, level),
             &block[HALF..],
@@ -1654,5 +1733,276 @@ mod tests {
         odd.extend([0x80, 0x00].repeat(5));
         let halves = [Half::Raw(vec![1u8; HALF]), Half::Lz(odd)];
         assert!(decode_block(&halves, HALF + 4).is_err());
+    }
+}
+
+/// P5KG: the encoder's speed-ups against PS5Upload's original code, kept here as the reference:
+/// the output must not change by a single byte, since the console has accepted these packages.
+#[doc(hidden)]
+pub mod p5kg_parity {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct RefNode {
+        cost: f32,
+        len: u32,
+        dist: u32,
+        recent: [u32; 3],
+        run: u32,
+    }
+
+    // PS5Upload's `parse_optimal`, unchanged but for its name and node type.
+    fn parse_optimal_reference(
+        buf: &[u8],
+        from: usize,
+        end: usize,
+        cands: &(Vec<u32>, Vec<(u32, u32)>),
+        costs: &Costs,
+    ) -> Vec<Cmd> {
+        let n = end - from;
+        let mut nodes = vec![
+            RefNode {
+                cost: f32::INFINITY,
+                len: 0,
+                dist: 0,
+                recent: [8; 3],
+                run: 0,
+            };
+            n + 1
+        ];
+        nodes[0].cost = 0.0;
+        let mut skip_until = 0;
+        for i in 0..n {
+            let p = from + i;
+            let node = nodes[i];
+            let byte = if costs.delta {
+                buf[p].wrapping_sub(buf[p - node.recent[0] as usize])
+            } else {
+                buf[p]
+            };
+            let lit = node.cost + costs.lit[byte as usize];
+            if lit < nodes[i + 1].cost {
+                nodes[i + 1] = RefNode {
+                    cost: lit,
+                    len: 0,
+                    dist: 0,
+                    recent: node.recent,
+                    run: node.run + 1,
+                };
+            }
+            // Inside a long match already priced, searching again would find the same match from
+            // every position (quadratic on long runs); literals still relax.
+            if p + 2 > end || p < skip_until {
+                continue;
+            }
+            let relax = |nodes: &mut [RefNode], len: usize, dist: usize, bits: f32, recent: [u32; 3]| {
+                let c = node.cost + bits;
+                let at = &mut nodes[i + len];
+                if c < at.cost {
+                    *at = RefNode {
+                        cost: c,
+                        len: len as u32,
+                        dist: dist as u32,
+                        recent,
+                        run: 0,
+                    };
+                }
+            };
+            let run = node.run as usize;
+            // Recent distances: no offset to send, so every length from 2 is worth pricing.
+            for (kind, &d) in node.recent.iter().enumerate() {
+                let d = d as usize;
+                if d > p || node.recent[..kind].contains(&(d as u32)) {
+                    continue;
+                }
+                let l = match_len(buf, p - d, p, end);
+                if l < 2 {
+                    continue;
+                }
+                if l >= NICE_LEN {
+                    skip_until = skip_until.max(p + l);
+                }
+                let mut recent = node.recent.map(|r| r as usize);
+                remember(&mut recent, d);
+                let recent = recent.map(|r| r as u32);
+                for len in priced_lengths(2, l) {
+                    relax(&mut nodes, len, d, costs.matched(run, len, kind), recent);
+                }
+            }
+            // New distances. The chain's candidates grow longer as they grow farther, so each length
+            // is priced only with the nearest candidate that reaches it: the cheapest offset.
+            let (starts, all) = cands;
+            let mut next_len = MIN_MATCH;
+            for &(l, d) in &all[starts[i] as usize..starts[i + 1] as usize] {
+                let (l, d) = (l as usize, d as usize);
+                if l >= NICE_LEN {
+                    skip_until = skip_until.max(p + l);
+                }
+                if node.recent.contains(&(d as u32)) {
+                    next_len = next_len.max(l + 1);
+                    continue;
+                }
+                let (code, _, nbits) = traditional_offset(d);
+                let offset_bits = costs.offs[code as usize] + nbits as f32;
+                let recent = [d as u32, node.recent[0], node.recent[1]];
+                for len in priced_lengths(next_len, l) {
+                    relax(
+                        &mut nodes,
+                        len,
+                        d,
+                        costs.matched(run, len, 3) + offset_bits,
+                        recent,
+                    );
+                }
+                next_len = next_len.max(l + 1);
+            }
+        }
+        // Walk the cheapest path back from the end.
+        let mut steps = Vec::new();
+        let mut i = n;
+        while i > 0 {
+            let node = nodes[i];
+            if node.len == 0 {
+                i -= 1;
+            } else {
+                steps.push((i - node.len as usize, node.len as usize, node.dist as usize));
+                i -= node.len as usize;
+            }
+        }
+        let mut cmds = Vec::with_capacity(steps.len());
+        let mut anchor = 0;
+        for &(at, len, dist) in steps.iter().rev() {
+            cmds.push(Cmd {
+                lit: at - anchor,
+                len,
+                dist,
+            });
+            anchor = at + len;
+        }
+        cmds
+    }
+
+    /// PS5Upload's `encode_block_at`: a new matcher for each half, the odd one fed the even half.
+    fn encode_block_reference(block: &[u8], level: Level) -> Vec<Half> {
+        let fresh = |len: usize| Matcher {
+            head: vec![-1; 1 << HASH_BITS],
+            prev: vec![-1; len],
+            chain: level.chain(),
+            filled: 0,
+        };
+        let mut m = fresh(block.len());
+        let even_end = block.len().min(HALF);
+        let mut halves = vec![Half::from_encoded(
+            encode_half(block, 0, even_end, true, &mut m, level),
+            &block[..even_end],
+        )];
+        if block.len() > HALF {
+            m = fresh(block.len());
+            for i in 0..even_end {
+                m.insert(block, i);
+            }
+            halves.push(Half::from_encoded(
+                encode_half(block, HALF, block.len(), false, &mut m, level),
+                &block[HALF..],
+            ));
+        }
+        halves
+    }
+
+    /// Blocks of the kinds a game holds: text, records, runs, noise, and mixes of them.
+    fn samples() -> Vec<Vec<u8>> {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let words = ["fn ", "let ", "match ", "block", " => ", "self.", "len", "(", ")", ";\n", "    ", "u64", "&mut ", "Some(", "None", ", ", "0x40000", "// the ", "half "];
+        let mut text = Vec::with_capacity(BLOCK);
+        while text.len() < BLOCK {
+            text.extend_from_slice(words[(rnd() % words.len() as u64) as usize].as_bytes());
+        }
+        text.truncate(BLOCK);
+        let records: Vec<u8> = (0..BLOCK / 16)
+            .flat_map(|i| {
+                let i = i as u32;
+                [i, i.wrapping_mul(3), 0x3F80_0000, i / 7].into_iter().flat_map(u32::to_le_bytes)
+            })
+            .collect();
+        let noise: Vec<u8> = (0..BLOCK).map(|_| rnd() as u8).collect();
+        let mut mixed = Vec::with_capacity(BLOCK);
+        while mixed.len() < BLOCK {
+            let n = (rnd() % 3000) as usize + 1;
+            match rnd() % 4 {
+                0 => mixed.extend(std::iter::repeat_n(rnd() as u8, n)),
+                1 => mixed.extend((0..n).map(|_| rnd() as u8 & 0x0F)),
+                2 => {
+                    let at = (rnd() as usize) % text.len().saturating_sub(n).max(1);
+                    mixed.extend_from_slice(&text[at..(at + n).min(text.len())]);
+                }
+                _ => mixed.extend((0..n).map(|_| rnd() as u8)),
+            }
+        }
+        mixed.truncate(BLOCK);
+        vec![
+            vec![0u8; BLOCK],
+            text.clone(),
+            records,
+            noise,
+            mixed.clone(),
+            mixed[..HALF + 12345].to_vec(),
+            text[..HALF - 999].to_vec(),
+            text[..100].to_vec(),
+        ]
+    }
+
+    /// Every check below; `Err` says which sample and level differ.
+    pub fn check() -> std::result::Result<(), String> {
+        encode_block_matches_reference()?;
+        parse_optimal_matches_reference()
+    }
+
+    fn encode_block_matches_reference() -> std::result::Result<(), String> {
+        for level in [Level::Fast, Level::Balanced, Level::Smallest] {
+            for (k, b) in samples().iter().enumerate() {
+                // Twice, so the second run starts from tables another block left behind.
+                for _ in 0..2 {
+                    if encode_block_at(b, level) != encode_block_reference(b, level) {
+                        return Err(format!("encode_block_at: sample {k} at {level:?}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_optimal_matches_reference() -> std::result::Result<(), String> {
+        for (k, b) in samples().iter().enumerate() {
+            let (from, end) = (SEED.min(b.len()), b.len().min(HALF));
+            if end < from + 16 {
+                continue;
+            }
+            let mut m = Matcher::new(b.len(), Level::Balanced);
+            m.fill_to(b, from);
+            let cands = all_candidates(b, from, end, &mut m);
+            let lazy = parse_lazy(b, from, end, |i| {
+                let j = i - from;
+                cands.1[cands.0[j] as usize..cands.0[j + 1] as usize]
+                    .last()
+                    .map_or((0, 0), |&(l, d)| (l as usize, d as usize))
+            });
+            let mut costs = Costs::measured(&streams(b, from, end, &lazy));
+            for pass in 0..3 {
+                let ours = parse_optimal(b, from, end, &cands, &costs);
+                let theirs = parse_optimal_reference(b, from, end, &cands, &costs);
+                let flat = |c: &[Cmd]| c.iter().map(|c| (c.lit, c.len, c.dist)).collect::<Vec<_>>();
+                if flat(&ours) != flat(&theirs) {
+                    return Err(format!("parse_optimal: sample {k}, pass {pass}"));
+                }
+                costs = Costs::measured(&streams(b, from, end, &ours));
+            }
+        }
+        Ok(())
     }
 }

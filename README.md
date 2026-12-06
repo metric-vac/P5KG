@@ -41,8 +41,8 @@ command line (`ps5pkgtool`). Both are single self-contained programs.
 - **File browser.** Explore the game inside a package, preview images, text and hex, and
   extract one file, one folder or everything.
 - **Convert game.** Turn a dump folder, `.pkg`, `.exfat` or `.ffpkg` into:
-  - an **FPKG** (installable debug package) with your choice of compression: **Fast**,
-    **Balanced (recommended)**, **Smallest**, or **Stored** (no compression, the game's own size);
+  - an **FPKG** (installable debug package) with your choice of compression: **Fast
+    (recommended)**, **Balanced**, **Smallest**, or **Stored** (no compression, the game's own size);
   - a **game image**: `.ffpkg` (UFS2), `.exfat`, or both.
 - **System entries.** List and export the package's `sce_sys` entries (param.json, icons,
   trophies, npbind, ...).
@@ -156,8 +156,8 @@ Click **Convert game** in the top bar (or **Convert** on a selected package):
 
      | Option | What you get |
      |---|---|
-     | Fast | Quickest build, slightly larger package |
-     | **Balanced (recommended)** | Good size at good speed (the original builder's settings) |
+     | **Fast (recommended)** | Quickest build; the package is a few percent larger |
+     | Balanced | A few percent smaller, about 4x slower (the original builder's settings) |
      | Smallest | Deepest search, slowest build |
      | Stored | No compression: the package is the size of the game itself |
 
@@ -185,7 +185,7 @@ Click **Convert game** in the top bar (or **Convert** on a selected package):
 ```
 ps5pkgtool convert <source> [output] [options]   convert a dump folder, .pkg, .exfat or .ffpkg
     --to fpkg|exfat|ffpkg                         target (default: from the output extension)
-    --compression fast|balanced|smallest|stored   FPKG compression (default: balanced)
+    --compression fast|balanced|smallest|stored   FPKG compression (default: fast)
     --content-id <ID>      override the content ID from param.json
     --legacy-writer        use P5KG 0.1.0's own FPKG writer (its packages do not launch)
     --force                overwrite an existing output file
@@ -266,11 +266,19 @@ Measured on Sifu (a 9 GB Kraken FPKG with 19.5 GB of game data, 114 files) on a 
 | Extract the whole game | 52.5 s | 12.7 s |
 | Decode / verify every block | 48.5 s | 2.5 s |
 | `info` | 0.15 s | 0.01 s |
-| Package to FPKG (Balanced) | | 220 s |
 | Dump folder to `.exfat` | | 10 s |
 | Dump folder to `.ffpkg` | | 26 s |
 
-Memory use stays at tens of megabytes regardless of package size.
+Building an FPKG, measured on Nine Sols (a 3.5 GB package holding 26.7 GB of game data) on the
+same PC:
+
+| Compression | Time | Package |
+|---|---:|---:|
+| Fast | 37 s | 3.38 GiB |
+| Balanced | 160 s | 3.26 GiB |
+
+Reading, verifying and extracting use tens of megabytes whatever the package size. Building an
+FPKG uses up to about 1 GB.
 
 How the output was checked against the original tool:
 

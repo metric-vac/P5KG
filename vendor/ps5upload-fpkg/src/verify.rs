@@ -824,6 +824,43 @@ fn verify_streaming_inner(
         None => Box::new(0..count),
         Some(v) => Box::new(v.into_iter().flat_map(span).chain(data..count)),
     };
+    // P5KG: the full sweep reads a batch at a time and checks its blocks on every thread: the
+    // same check of the same blocks as the loop below, which the sampled sweep still takes.
+    if seed.is_none() {
+        let per = crate::par::BATCH / BLOCK;
+        let mut first = 0u64;
+        while first < count {
+            if crate::workshop::checkpoint_opt(cancel) {
+                return format_err("cancelled");
+            }
+            let n = (count - first).min(per);
+            let batch = file.read_at(fih.pfs_offset + first * BLOCK, (n * BLOCK) as usize)?;
+            let matched = crate::par::map_chunks(&batch, BLOCK as usize, |k, raw| {
+                let index = first + k as u64;
+                // The superblock is not encrypted; it was matched against the game digest above.
+                if index == sb_index {
+                    return true;
+                }
+                match &xts {
+                    None => sha3(raw) == digests[index as usize],
+                    Some(xts) => [index, SIGNED_SECTOR_FLAG | index].into_iter().any(|sector| {
+                        let mut pt = raw.to_vec();
+                        xts.decrypt(sector, &mut pt);
+                        sha3(&pt) == digests[index as usize]
+                    }),
+                }
+            });
+            bad += matched.iter().filter(|m| !**m).count() as u64;
+            first += n;
+            done += n;
+            progress(done * BLOCK, total);
+        }
+    }
+    let indices: Box<dyn Iterator<Item = u64>> = if seed.is_none() {
+        Box::new(std::iter::empty())
+    } else {
+        indices
+    };
     for index in indices {
         // The superblock is not encrypted; it was matched against the game digest above.
         if index != sb_index {

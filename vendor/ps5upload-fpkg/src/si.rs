@@ -112,16 +112,20 @@ pub fn chunk_crc_table_with(
 ) -> Result<Vec<u8>> {
     let blocks = zip_start.div_ceil(BLOCK);
     let mut out = Vec::with_capacity(blocks as usize * 4);
-    for i in 0..blocks {
-        if i.is_multiple_of(256) {
-            if crate::workshop::checkpoint_opt(cancel) {
-                return format_err("cancelled");
-            }
-            progress(i * BLOCK);
+    // P5KG: read a batch at a time and checksum its blocks on every thread; the same CRCs in
+    // the same order as one block at a time.
+    let mut start = 0u64;
+    while start < zip_start {
+        if crate::workshop::checkpoint_opt(cancel) {
+            return format_err("cancelled");
         }
-        let start = i * BLOCK;
-        let len = (zip_start - start).min(BLOCK) as usize;
-        out.extend_from_slice(&crc32c(&file.read_at(start, len)?).to_le_bytes());
+        progress(start);
+        let len = (zip_start - start).min(crate::par::BATCH) as usize;
+        let batch = file.read_at(start, len)?;
+        for c in crate::par::map_chunks(&batch, BLOCK as usize, |_, b| crc32c(b)) {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        start += len as u64;
     }
     if crate::workshop::checkpoint_opt(cancel) {
         return format_err("cancelled");

@@ -7,7 +7,7 @@ the original is listed in **Missing features** below, each with the C# class to 
 
 ## Project state (read first)
 
-- **GitHub:** `metric-vac/P5KG`, currently **private** (the user asked to keep it private "for now").
+- **GitHub:** `metric-vac/P5KG`, **public** since v0.2.0 (2026-12-06), with topics and Discussions.
   The default branch is `main`. Release v0.1.0 has Linux and Windows archives. Release v0.1.1 ships
   the extraction fix and the launchable FPKG pipeline. Commit
   only when asked, end commit messages with the Co-Authored-By trailer, and don't change
@@ -23,8 +23,10 @@ the original is listed in **Missing features** below, each with the C# class to 
   `P5KG-<tag>-{linux-x86_64.tar.gz,windows-x86_64.zip}` plus `.sha256`. `ci.yml` builds and
   tests both OSes on every push to main. Don't upload locally built Linux binaries: Fedora's glibc
   is too new for older distros.
-- **User test data:** `~/Downloads/fpkgs/UP2703-PPSA05132_00-WUGUAN0000000001-A0124-V0124.pkg`
-  (Sifu, 9 GB). The user deleted the Sifu dump folder that used to sit next to it. That dump had
+- **User test data:** `~/Downloads/fpkgs/ninesols.pkg` (Nine Sols, 3.5 GB packed, 26.7 GiB
+  extracted). It and Sifu (no longer on disk) launched on hardware when converted with v0.1.1+.
+  The user also has two small PS5 sources for quick checks (an .exfat and a dump folder); ask
+  for their paths. The user deleted the Sifu dump folder that used to sit next to it. That dump had
   no `sce_sys/param.json`, so dump -> FPKG failed by design while .pkg -> FPKG worked. The user
   also extracts other games (e.g. Minecraft, which has thousands of small files).
 - **`/tmp` is a 16 GB tmpfs.** Write full-size test outputs (about 20 GB) under the project
@@ -41,8 +43,7 @@ the original is listed in **Missing features** below, each with the C# class to 
   at the PFS super-root); the GUI file tree shows only `/uroot`; extraction hit "Too many open
   files (os error 24)" on Minecraft and now keeps at most 16 output files open per worker
   (`MAX_OPEN_PER_WORKER` in extract.rs).
-- 2026-12-01 (later; **uncommitted**: the user said not to commit yet, and the v0.1.1 release
-  is still pending): (1) The GUI "+ Open" button is a dropdown with PS5 package (.pkg), Game
+- 2026-12-01 (later; shipped in v0.1.1): (1) The GUI "+ Open" button is a dropdown with PS5 package (.pkg), Game
   folder (dump), and Other > FFPKG / exFAT / any image. Game folders and images are first-class
   library entries (`work::ItemKind`, `GameSrc`, `FileSrc`): overview, files tab with preview,
   extract (`work::extract_game`), convert. Library folders now also pick up .ffpkg/.exfat and
@@ -60,7 +61,7 @@ the original is listed in **Missing features** below, each with the C# class to 
   GPU acceleration was looked at and not done: Kraken LZ parsing is serial and branchy, AES
   already uses AES-NI, and SHA3 over the package is one sequential stream (about 384 MB/s,
   about 11 s for 4 GB, now the floor of that stage).
-- 2026-12-01 (evening, also **uncommitted**): the user reported a converted FPKG failing to
+- 2026-12-01 (evening, shipped in v0.1.1): the user reported a converted FPKG failing to
   start on the console with CE-100096-6 and put PS5Upload (a GPL builder whose packages launch)
   in `../ps5upload/`. Our output was a faithful ProsperoPkgTool layout and lacked several things
   PS5Upload adds; all now in `src/build/launch.rs`: debug `license.dat`/`license.info` CNT
@@ -90,22 +91,23 @@ the original is listed in **Missing features** below, each with the C# class to 
   clear with `PPRPLAIN-NOAUTH!` in the seed slots (outer superblock 0x370, CNT 0x4A0), which the
   jailbroken console's PPR read path serves unauthenticated; plaintext builds also zero every PFS
   timestamp. `build_fpkg` now does the same (`PkgOptions::encrypt_outer`, CLI `--encrypt-outer`
-  for the old behaviour; `--seed` only applies with it). Both verifiers pass; hardware test pending.
-  If it still fails, the NAPS/image-writer difference above is next.
+  for the old behaviour; `--seed` only applies with it). Both verifiers pass, but
+  the console still refused it, which led to the image-writer port below.
 - **2026-12-01, image writer:** still CE-100096-6 with the plaintext outer image. PS5Upload's
-  crates `ps5upload-fpkg`/`ps5upload-pkg` are now vendored unmodified in `vendor/` (standalone
+  crates `ps5upload-fpkg`/`ps5upload-pkg` are now vendored in `vendor/` (standalone
   manifests, no tests/examples) and `convert --to fpkg` builds through
   `ps5upload_fpkg::build::build_controlled` (`src/build/upkg.rs`): its data-first inner image,
   Kraken block layout with native-span NAPS, plaintext outer image, CNT/FIH/SI and its read-back
   verification. Nine Sols: 3.26 GiB in 166 s (our writer: 3.93 GiB in 27 s); our `verify` reads
   it as native-span-v1 and decodes every block. Our own writer stays behind `--legacy-writer`
   (`PkgOptions::legacy_writer`); `--no-fake-sign` and `--seed` without `--encrypt-outer` have no
-  effect on the new path. Hardware test pending. To update the vendored code, recopy `src/` from
+  effect on the new path. To update the vendored code, recopy `src/` from
   `PS5PKG/ps5upload/engine/crates/` and keep the manifests.
   Hardware: both Nine Sols and Sifu launch (confirmed by the user 2026-12-01). The vendored
   `build.rs` carries one P5KG patch, `BuildRequest::open` (`SourceOpener`): `upkg.rs` falls back
   to our reader (`tree::from_pkg`) for packages PS5Upload's reader rejects (ProsperoPkgTool / P5KG
-  0.1.0 coffset dialects, custom passcodes). Re-apply it when updating the vendored copy.
+  0.1.0 coffset dialects, custom passcodes). Re-apply it, and the speed patches below
+  ("Vendored PS5Upload patches"), when updating the vendored copy.
 - **2026-12-01, fill blocks:** our NAPS parsers treated every `even=1, kde=0, 8-byte half` record
   as a zero hole. Those are bare one-symbol Kraken entropy halves, a repeated byte that need not be
   zero (Nine Sols: 0xCD and 0x22 runs in two `.resS` files). `InnerBlock::is_fill` now decodes
@@ -118,6 +120,49 @@ the original is listed in **Missing features** below, each with the C# class to 
   same set `tree::from_pkg` uses: param.json, icons, trophies, nptitle ...; files the inner image
   already gave are kept), so the folder converts and loads like a dump.
   Released as **v0.1.2**.
+- **2026-12-06, FPKG speed:** the user asked for FPKG conversion as fast and light as possible
+  without breaking packages. Every change keeps PS5Upload's output byte for byte (checked
+  against the committed code on folder, .exfat, .pkg via both readers, all four levels and the
+  encrypted outer image, on Linux and under Wine). Nine Sols: Fast 110 s -> 37 s, Balanced
+  180 s -> 160 s, peak memory 0.6 -> 0.9-1.1 GB. The causes were one thread reading and
+  decoding the source and SHA3-hashing every file while the encoders waited, and serial
+  write/verify passes. Balanced stays slow by design: its two optimal-parse passes are ~7x the
+  work of Fast for ~4% smaller packages (Fast is PS5Upload's own lazy level, same stream writer).
+  `-j/--threads` now caps the pipeline too (`workshop::set_thread_cap`).
+  At the user's request **Fast is now the default** (CLI, GUI dialog, `PkgOptions`); Balanced
+  keeps the original builder's settings. A Fast-built package has not been tried on hardware yet.
+  `docs/screenshots/convert.png` was retaken from a neutral "Demo Game" package (`/tmp/p5kg-demo`).
+  Released as **v0.2.0**; the repo was made public then (2026-12-06).
+
+## Vendored PS5Upload patches
+
+`vendor/ps5upload-fpkg` is PS5Upload's code with these P5KG changes, each marked `P5KG` in the
+source. Re-apply them after recopying `src/` from `PS5PKG/ps5upload/engine/crates/`:
+- `build.rs`: `BuildRequest::open` / `SourceOpener` (P5KG's reader as fallback); the
+  `shared` reader handed to `stream::StreamRequest`, less param.json, generated and repaired files.
+- `source.rs`: `SharedRead` and `SourceTree::shared_reader` (default `None`); folders read in
+  parallel; `open()` wraps image sources in `Pooled` (at most `POOL_MAX` = 6 copies opened from
+  the path; each `PkgSource` holds ~66 MB of tables, 3 copies were measurably slower).
+- `fself.rs`: `Signed::shared_reader` (the files it rewrites stay serial).
+- `kraken_image.rs`: `compress` reads blocks on the encoder threads (`Payload::Fetch`) and
+  hashes pooled files on their own threads, largest first (`HASH_CHUNK`).
+- `stream.rs`: the write stage digests/encrypts/CRCs the compressed image in 32 MiB batches on
+  every thread (`WRITE_BATCH`, `FileDigester::push_block`).
+- `verify.rs` (full sweep) and `si.rs` (`chunk_crc_table_with`): batched, on every thread via
+  the new `par.rs` (`map_chunks`).
+- `kraken.rs`: `parse_optimal` (cost array split out, run cost per position, `priced_span`),
+  4-byte early reject in `Matcher::best`/`candidates`, per-thread hash tables (`TABLES`), the
+  odd half reusing the even half's matcher (`fill_to`). `p5kg_parity` keeps PS5Upload's
+  original parse/encode as the reference; `upkg::tests::vendored_encoder_matches_ps5upload`
+  runs it. The vendored crate's own tests do not build here (missing fixtures/dev-deps).
+
+### FPKG pipeline parity
+
+A build stamps the clock into the image, so compare builds with `P5KG_TEST_FIXED_TIME=1` set:
+build the committed code (`git archive HEAD | tar -x -C <scratch>`, its own `CARGO_TARGET_DIR`,
+and the same env check patched into its `upkg.rs`) and `cmp` the packages. A Kraken benchmark
+harness (sample every 24th 256 KiB block of an extracted game, encode in parallel, hash the
+halves) shows encoder changes in seconds; `pprof` works for profiling where `perf` is blocked.
 
 ## Layout
 
@@ -134,7 +179,8 @@ src/lib.rs          engine crate (shared by both binaries)
   meta.rs           param.json summary, param.sfo parser, PlayGo header counts
   build/            game conversion (CLI `convert`, GUI "Convert game")
     convert.rs      entry point: detect source, gather files, dispatch to FPKG / exFAT / FFPKG
-    tree.rs         sources -> file list (dump folder; .pkg = /uroot files + CNT sce_sys entries)
+    tree.rs         sources -> file list (dump folder; .pkg = /uroot files + CNT sce_sys entries);
+                    write_cnt_sce_sys adds those entries to an extracted folder
     source.rs       SrcFile/Source (disk, memory, package mount range, image extents)
     mod.rs          FPKG build orchestration (ProsperoDebugPackageBuilder file-backed path + Core wrapper)
     kenc.rs         Kraken encoder (KrakenLzEncoder + KrakenHuffmanArrayEncoder), Effort presets
@@ -146,7 +192,8 @@ src/lib.rs          engine crate (shared by both binaries)
     media.rs        param.json, sce_sys -> CNT media (+PNG->BC7 DDS), fake SELF, UCP repair
     launch.rs       launch requirements (from PS5Upload): debug license, param.json rewrites,
                     PlayGo scenario, stale-file rules, ampr_emu.index, fself content id
-    upkg.rs         FPKG target: drives the vendored PS5Upload pipeline (vendor/ps5upload-fpkg)
+    upkg.rs         FPKG target: drives the vendored PS5Upload pipeline (vendor/ps5upload-fpkg);
+                    P5KG_TEST_FIXED_TIME pins the build time for byte comparisons
     keys/           RSA moduli, right.sprx, exFAT up-case table (from ProsperoPkgTool.dll / Ffpfsc)
     image/exfat.rs  exFAT writer (ExfatImage, byte-identical) + reader
     image/ufs2.rs   UFS2/FFPKG writer (Ufs2ImageCreator newfs+populate+patch, single pass) + reader

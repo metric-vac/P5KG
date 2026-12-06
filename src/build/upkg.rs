@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use ps5upload_fpkg::build::{self, BuildControl, BuildRequest, SourceOpener, Stage};
-use ps5upload_fpkg::source::{SourceFile, SourceTree};
+use ps5upload_fpkg::source::{SharedRead, SourceFile, SourceTree};
 use std::collections::HashMap;
 use std::sync::Arc;
 use ps5upload_fpkg::kraken::Level;
@@ -55,17 +55,37 @@ impl SourceTree for P5Tree {
         self.file(path)?.read_all().map_err(fmt_err)
     }
     fn read_range(&mut self, path: &str, offset: u64, len: usize) -> ps5upload_fpkg::Result<Vec<u8>> {
-        let f = self.file(path)?;
-        let n = (len as u64).min(f.len.saturating_sub(offset)) as usize;
-        let mut buf = vec![0u8; n];
-        if n > 0 {
-            f.open().and_then(|r| r.read_at(offset, &mut buf)).map_err(fmt_err)?;
-        }
-        Ok(buf)
+        range_of(self.file(path)?, offset, len)
     }
     fn describe(&self) -> String {
         self.label.clone()
     }
+    /// The encoder threads read their own blocks: every `SrcFile` reads through `&self`.
+    fn shared_reader(&self) -> Option<SharedRead> {
+        let files = Arc::new(self.files.clone());
+        let index = Arc::new(self.index.clone());
+        let listed = Arc::clone(&index);
+        Some(SharedRead::new(
+            move |p| listed.contains_key(p),
+            move |p, offset, len| {
+                let f = index
+                    .get(p)
+                    .map(|&i| &files[i])
+                    .ok_or_else(|| ps5upload_fpkg::Error::Format(format!("{p}: not in the source")))?;
+                range_of(f, offset, len)
+            },
+        ))
+    }
+}
+
+/// Up to `len` bytes of `f` at `offset`, as the build reads a source file.
+fn range_of(f: &SrcFile, offset: u64, len: usize) -> ps5upload_fpkg::Result<Vec<u8>> {
+    let n = (len as u64).min(f.len.saturating_sub(offset)) as usize;
+    let mut buf = vec![0u8; n];
+    if n > 0 {
+        f.open().and_then(|r| r.read_at(offset, &mut buf)).map_err(fmt_err)?;
+    }
+    Ok(buf)
 }
 
 pub struct Built {
@@ -117,6 +137,12 @@ pub fn build(src: &Path, out: &Path, opts: &PkgOptions, src_passcode: Option<&st
     req.kraken = true;
     req.image_mode = if opts.encrypt_outer { ps5upload_fpkg::ImageMode::Native } else { ps5upload_fpkg::ImageMode::PlaintextNoAuth };
     req.seed = opts.seed;
+    // Development aid: a build stamps the clock into the image's timestamps, so two builds never
+    // match. P5KG_TEST_FIXED_TIME pins it, for byte-for-byte comparisons (CLAUDE.md, "FPKG
+    // pipeline parity").
+    if std::env::var_os("P5KG_TEST_FIXED_TIME").is_some() {
+        req.time = Some((1_700_000_000, 0));
+    }
     // PS5Upload's reader first; a package it cannot read (an older P5KG or ProsperoPkgTool
     // build) is read through P5KG's own reader instead.
     let pass = src_passcode.map(str::to_string);
@@ -143,7 +169,9 @@ pub fn build(src: &Path, out: &Path, opts: &PkgOptions, src_passcode: Option<&st
     let label = Cell::new("Checking the source");
     let opened = Cell::new(false);
     let last = Cell::new(0u64);
+    let t0 = std::time::Instant::now();
     let mut on_stage = |s: Stage| {
+        if std::env::var_os("P5KG_TIMING").is_some() { eprintln!("[timing] {:>8.3}s {}", t0.elapsed().as_secs_f64(), stage_label(s)); }
         label.set(stage_label(s));
         opened.set(false);
         last.set(0);
@@ -164,6 +192,7 @@ pub fn build(src: &Path, out: &Path, opts: &PkgOptions, src_passcode: Option<&st
         ps5upload_fpkg::Error::Cancelled => anyhow!("Cancelled"),
         e => anyhow!("{e}"),
     })?;
+    if std::env::var_os("P5KG_TIMING").is_some() { eprintln!("[timing] {:>8.3}s end", t0.elapsed().as_secs_f64()); }
     ctl.end();
     for w in &report.warnings {
         ctl.log(&format!("Warning: {w}"));
@@ -178,4 +207,14 @@ pub fn build(src: &Path, out: &Path, opts: &PkgOptions, src_passcode: Option<&st
     };
     ctl.log(&format!("Wrote {} ({} bytes)", report.path.display(), report.size));
     Ok(Built { path: report.path, size: report.size, files })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The speed-ups in the vendored encoder (`vendor/ps5upload-fpkg/src/kraken.rs`, marked
+    /// "P5KG") give PS5Upload's bytes exactly: the console has accepted those.
+    #[test]
+    fn vendored_encoder_matches_ps5upload() {
+        ps5upload_fpkg::kraken::p5kg_parity::check().unwrap();
+    }
 }

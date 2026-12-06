@@ -607,6 +607,22 @@ impl SourceTree for Signed {
         self.inner.release();
     }
 
+    // P5KG: the files this wrapper rewrites stay on its serial reader.
+    fn shared_reader(&self) -> Option<crate::source::SharedRead> {
+        let special: std::collections::HashSet<String> = self
+            .plans
+            .keys()
+            .chain(self.stamps.keys())
+            .cloned()
+            .chain([ampr_index::NAME.to_string()])
+            .collect();
+        Some(
+            self.inner
+                .shared_reader()?
+                .except(move |p| special.contains(p)),
+        )
+    }
+
     fn files(&self) -> &[SourceFile] {
         &self.files
     }

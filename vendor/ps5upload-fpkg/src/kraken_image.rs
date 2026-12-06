@@ -252,6 +252,16 @@ fn pipeline_local<T: Send, U: Send>(
     })
 }
 
+/// P5KG: a block's bytes as the producer hands them to an encoder thread: read already, or to be
+/// read there through the shared reader (a file, at this offset).
+enum Payload {
+    Ready(Vec<u8>),
+    Fetch(String, u64),
+}
+
+/// P5KG: how much of a file the hashing threads read at a time.
+const HASH_CHUNK: u64 = 16 * UBLOCK;
+
 /// Compress the image described by `plan` into `spool` from byte `base` on. `read` fetches a byte range of a source
 /// file, `metadata` is the metadata region's logical bytes and `keystone` the generated one.
 #[allow(clippy::too_many_arguments)]
@@ -260,6 +270,7 @@ pub fn compress(
     metadata: &[u8],
     keystone: &[u8],
     read: SourceRead<'_>,
+    shared: Option<&crate::source::SharedRead>,
     spool: File,
     base: u64,
     threads: usize,
@@ -284,26 +295,126 @@ pub fn compress(
     let mut file_stored_at = vec![0u64; files];
     let mut open: Option<(usize, Hasher)> = None;
     let mut done = 0u64;
-    pipeline_local(
-        threads.max(1),
-        || {
-            let Some(t) = next.next() else {
-                return Ok(None);
-            };
-            if crate::workshop::checkpoint(cancel) {
+    // P5KG: with a shared reader, the encoder threads read their own blocks of the files it
+    // serves, and those files are hashed whole on threads of their own, largest first (one
+    // SHA3 stream per file cannot be split, but files can run side by side). This thread is
+    // left to order and write. The bytes read, hashed and encoded are the same as before.
+    let pooled: Vec<bool> = plan
+        .afid_order
+        .iter()
+        .map(|&fi| {
+            let f = &plan.files[fi];
+            f.size > 0
+                && !(f.generated && f.path == plan::KEYSTONE)
+                && shared.is_some_and(|r| r.handles(&f.path))
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..files).filter(|&a| pooled[a]).collect();
+    order.sort_by_key(|&a| std::cmp::Reverse(plan.files[plan.afid_order[a]].size));
+    let hashers = if order.is_empty() {
+        0
+    } else {
+        (threads / 4).clamp(1, 8)
+    };
+    let stop = AtomicBool::new(false);
+    let next_file = std::sync::atomic::AtomicUsize::new(0);
+    let hashed: std::sync::Mutex<Vec<(usize, Result<[u8; 32]>)>> = Default::default();
+    let hash_file = |afid: usize| -> Result<[u8; 32]> {
+        let f = &plan.files[plan.afid_order[afid]];
+        let r = shared.expect("only files a shared reader serves are pooled");
+        let mut h = Hasher::new();
+        let mut off = 0u64;
+        while off < f.size {
+            if stop.load(std::sync::atomic::Ordering::Relaxed)
+                || crate::workshop::checkpoint(cancel)
+            {
                 return format_err("the build was cancelled");
             }
-            let bytes = match (&t.owner, &t.source) {
-                (Owner::File(_), Some((path, off))) => {
-                    let mut b = if t.real == 0 {
-                        Vec::new()
-                    } else if t.generated_keystone {
-                        keystone
-                            .get(*off as usize..*off as usize + t.real)
-                            .ok_or_else(|| crate::Error::Format("keystone is short".into()))?
-                            .to_vec()
-                    } else {
-                        let b = read(path, *off, t.real)?;
+            let n = (f.size - off).min(HASH_CHUNK) as usize;
+            let b = r.read(&f.path, off, n)?;
+            if b.len() != n {
+                return format_err(format!(
+                    "{} gave {} bytes at {off} where the plan fixed {n}",
+                    f.path,
+                    b.len()
+                ));
+            }
+            h.update(&b);
+            off += n as u64;
+        }
+        Ok(h.finish())
+    };
+    let lane = crate::workshop::Lane::current();
+    let piped = std::thread::scope(|s| {
+        for _ in 0..hashers {
+            let (order, next_file, hashed, hash_file) = (&order, &next_file, &hashed, &hash_file);
+            s.spawn(move || {
+                lane.enter();
+                loop {
+                    let k = next_file.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&afid) = order.get(k) else {
+                        return;
+                    };
+                    let r = hash_file(afid);
+                    let failed = r.is_err();
+                    hashed.lock().expect("hash results").push((afid, r));
+                    if failed {
+                        return;
+                    }
+                }
+            });
+        }
+        let r = pipeline_local(
+            threads.max(1),
+            || {
+                let Some(t) = next.next() else {
+                    return Ok(None);
+                };
+                if crate::workshop::checkpoint(cancel) {
+                    return format_err("the build was cancelled");
+                }
+                let payload = match (&t.owner, &t.source) {
+                    (Owner::File(afid), Some((path, off)))
+                        if t.real > 0 && !t.generated_keystone && pooled[*afid] =>
+                    {
+                        Payload::Fetch(path.clone(), *off)
+                    }
+                    (Owner::File(_), Some((path, off))) => {
+                        let mut b = if t.real == 0 {
+                            Vec::new()
+                        } else if t.generated_keystone {
+                            keystone
+                                .get(*off as usize..*off as usize + t.real)
+                                .ok_or_else(|| crate::Error::Format("keystone is short".into()))?
+                                .to_vec()
+                        } else {
+                            let b = read(path, *off, t.real)?;
+                            if b.len() != t.real {
+                                return format_err(format!(
+                                    "{path} gave {} bytes at {off} where the plan fixed {}",
+                                    b.len(),
+                                    t.real
+                                ));
+                            }
+                            b
+                        };
+                        b.resize(t.len, 0);
+                        Payload::Ready(b)
+                    }
+                    (Owner::Meta, _) => {
+                        let at = (t.logical - plan.meta_base) as usize;
+                        Payload::Ready(metadata[at..at + t.len].to_vec())
+                    }
+                    _ => Payload::Ready(vec![0u8; t.len]),
+                };
+                Ok(Some((t, payload)))
+            },
+            |(t, payload)| {
+                let bytes = match payload {
+                    Payload::Ready(b) => b,
+                    Payload::Fetch(path, off) => {
+                        let r = shared.expect("fetched only through a shared reader");
+                        let mut b = r.read(&path, off, t.real)?;
                         if b.len() != t.real {
                             return format_err(format!(
                                 "{path} gave {} bytes at {off} where the plan fixed {}",
@@ -311,76 +422,83 @@ pub fn compress(
                                 t.real
                             ));
                         }
+                        b.resize(t.len, 0);
                         b
-                    };
-                    b.resize(t.len, 0);
-                    b
-                }
-                (Owner::Meta, _) => {
-                    let at = (t.logical - plan.meta_base) as usize;
-                    metadata[at..at + t.len].to_vec()
-                }
-                _ => vec![0u8; t.len],
-            };
-            Ok(Some((t, bytes)))
-        },
-        |(t, bytes)| {
-            // Stored (`PS5UPLOAD_FPKG_KRAKEN_STORE=1`, see `store_only`): every half raw, the same
-            // layout with nothing for the console's decoder to decompress.
-            let halves = if store_only() || level == kraken::Level::Stored {
-                bytes
-                    .chunks(kraken::HALF)
-                    .map(|h| Half::Raw(h.to_vec()))
-                    .collect()
-            } else {
-                kraken::encode_block_at(&bytes, level)
-            };
-            // Proof before it is kept: the block decodes back to exactly its source.
-            if kraken::decode_block(&halves, bytes.len())? != bytes {
-                return format_err(format!("block at {:#x} does not round-trip", t.logical));
-            }
-            Ok((t, bytes, halves))
-        },
-        |(t, bytes, halves)| {
-            // Everything is stored back to back, so the stored position never jumps and the only
-            // anchors the descriptor needs are the ones that open each 16-record window.
-            if let Owner::File(afid) = t.owner {
-                if open.as_ref().is_none_or(|(a, _)| *a != afid) {
-                    if let Some((a, h)) = open.take() {
-                        file_digests[a] = h.finish();
                     }
-                    open = Some((afid, Hasher::new()));
-                    file_stored_at[afid] = cursor;
+                };
+                // Stored (`PS5UPLOAD_FPKG_KRAKEN_STORE=1`, see `store_only`): every half raw, the
+                // same layout with nothing for the console's decoder to decompress.
+                let halves = if store_only() || level == kraken::Level::Stored {
+                    bytes
+                        .chunks(kraken::HALF)
+                        .map(|h| Half::Raw(h.to_vec()))
+                        .collect()
+                } else {
+                    kraken::encode_block_at(&bytes, level)
+                };
+                // Proof before it is kept: the block decodes back to exactly its source.
+                if kraken::decode_block(&halves, bytes.len())? != bytes {
+                    return format_err(format!("block at {:#x} does not round-trip", t.logical));
                 }
-                if let Some((_, h)) = open.as_mut() {
-                    h.update(&bytes[..t.real]);
+                Ok((t, bytes, halves))
+            },
+            |(t, bytes, halves)| {
+                // Everything is stored back to back, so the stored position never jumps and the
+                // only anchors the descriptor needs are the ones that open each 16-record window.
+                if let Owner::File(afid) = t.owner {
+                    if open.as_ref().is_none_or(|(a, _)| *a != afid) {
+                        if let Some((a, h)) = open.take() {
+                            file_digests[a] = h.finish();
+                        }
+                        open = Some((afid, Hasher::new()));
+                        file_stored_at[afid] = cursor;
+                    }
+                    if let Some((_, h)) = open.as_mut().filter(|_| !pooled[afid]) {
+                        h.update(&bytes[..t.real]);
+                    }
                 }
-            }
-            let stored_at = cursor;
-            let mut parts = Vec::with_capacity(2);
-            let mut delta = [false; 2];
-            for (k, h) in halves.iter().enumerate() {
-                let b = h.bytes();
-                out.write_all(b)?;
-                cursor += b.len() as u64;
-                parts.push((b.len() as u32, h.is_lz()));
-                delta[k] = h.is_delta();
-            }
-            blocks.push(StoredBlock {
-                logical: t.logical,
-                len: t.len as u32,
-                stored_at,
-                halves: parts,
-                delta,
-                owner: t.owner,
-            });
-            done += t.len as u64;
-            progress(done, total);
-            Ok(())
-        },
-    )?;
+                let stored_at = cursor;
+                let mut parts = Vec::with_capacity(2);
+                let mut delta = [false; 2];
+                for (k, h) in halves.iter().enumerate() {
+                    let b = h.bytes();
+                    out.write_all(b)?;
+                    cursor += b.len() as u64;
+                    parts.push((b.len() as u32, h.is_lz()));
+                    delta[k] = h.is_delta();
+                }
+                blocks.push(StoredBlock {
+                    logical: t.logical,
+                    len: t.len as u32,
+                    stored_at,
+                    halves: parts,
+                    delta,
+                    owner: t.owner,
+                });
+                done += t.len as u64;
+                progress(done, total);
+                Ok(())
+            },
+        );
+        if r.is_err() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    });
+    piped?;
     if let Some((a, h)) = open.take() {
         file_digests[a] = h.finish();
+    }
+    // The pooled files' digests, from their own threads.
+    let hashed = hashed.into_inner().expect("hash results");
+    if hashed.len() != order.len() {
+        if let Some((_, Err(e))) = hashed.into_iter().find(|(_, r)| r.is_err()) {
+            return Err(e);
+        }
+        return format_err("a file was left unhashed");
+    }
+    for (afid, r) in hashed {
+        file_digests[afid] = r?;
     }
     // Files with no bytes still have a digest: that of nothing.
     for (afid, &fi) in plan.afid_order.iter().enumerate() {
