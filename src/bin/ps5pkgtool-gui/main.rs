@@ -185,7 +185,11 @@ impl App {
         let mut changed = false;
         for p in paths {
             let p = std::fs::canonicalize(&p).unwrap_or(p);
-            self.settings.hidden.retain(|h| h != &p);
+            // Adding something again brings back what was removed from the library under it
+            // (a library folder's entries are remembered as hidden when removed one by one).
+            let hidden = self.settings.hidden.len();
+            self.settings.hidden.retain(|h| !h.starts_with(&p));
+            changed |= self.settings.hidden.len() != hidden;
             if p.is_dir() && (as_games || work::is_game_dir(&p)) {
                 if first_pkg.is_none() {
                     first_pkg = Some(p.clone());
@@ -197,8 +201,10 @@ impl App {
             } else if p.is_dir() {
                 if !self.settings.folders.contains(&p) {
                     self.settings.folders.push(p);
-                    changed = true;
                 }
+                // Even a folder already in the library is scanned again: picking it is a request
+                // to see what it holds now.
+                changed = true;
             } else if p.is_file() {
                 if first_pkg.is_none() {
                     first_pkg = Some(p.clone());
