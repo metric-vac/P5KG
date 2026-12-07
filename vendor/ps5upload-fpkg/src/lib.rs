@@ -67,6 +67,7 @@ pub mod rsa;
 pub mod sample;
 pub mod sdk_rules;
 pub mod self_repair;
+pub mod sha3x4;
 pub mod si;
 pub mod si_write;
 pub mod source;

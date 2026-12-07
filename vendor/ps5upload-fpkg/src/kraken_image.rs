@@ -311,8 +311,11 @@ pub fn compress(
         .collect();
     let mut order: Vec<usize> = (0..files).filter(|&a| pooled[a]).collect();
     order.sort_by_key(|&a| std::cmp::Reverse(plan.files[plan.afid_order[a]].size));
+    // P5KG: a 4-way hasher thread does about twice the work of a scalar one.
     let hashers = if order.is_empty() {
         0
+    } else if crate::sha3x4::available() {
+        (threads / 8).clamp(1, 4)
     } else {
         (threads / 4).clamp(1, 8)
     };
@@ -347,9 +350,32 @@ pub fn compress(
     let lane = crate::workshop::Lane::current();
     let piped = std::thread::scope(|s| {
         for _ in 0..hashers {
-            let (order, next_file, hashed, hash_file) = (&order, &next_file, &hashed, &hash_file);
+            let (order, next_file, hashed, hash_file, stop) = (&order, &next_file, &hashed, &hash_file, &stop);
             s.spawn(move || {
                 lane.enter();
+                // P5KG: with AVX2, four files at a time through one vectorised SHA3; the digests
+                // are the same (tests/sha3x4.rs in P5KG).
+                if crate::sha3x4::available() {
+                    return crate::sha3x4::hash_streams(
+                        HASH_CHUNK as usize,
+                        || {
+                            let k = next_file.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let afid = *order.get(k)?;
+                            Some((afid, plan.files[plan.afid_order[afid]].size))
+                        },
+                        |afid, off, n| {
+                            if stop.load(std::sync::atomic::Ordering::Relaxed)
+                                || crate::workshop::checkpoint(cancel)
+                            {
+                                return format_err("the build was cancelled");
+                            }
+                            let f = &plan.files[plan.afid_order[afid]];
+                            let r = shared.expect("only files a shared reader serves are pooled");
+                            r.read(&f.path, off, n)
+                        },
+                        |afid, r| hashed.lock().expect("hash results").push((afid, r)),
+                    );
+                }
                 loop {
                     let k = next_file.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(&afid) = order.get(k) else {
