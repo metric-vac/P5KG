@@ -124,6 +124,59 @@ struct Outer {
     /// The native mode's keys; `None` for a plaintext package, whose blocks are stored as they are.
     xts: Option<Xts>,
     cache: Lru,
+    /// P5KG: which blocks already matched their digest, shared by every copy of this package
+    /// open in the process (see [`Checked`]).
+    checked: std::sync::Arc<Checked>,
+}
+
+/// P5KG: the outer blocks of one package already matched against their digests, shared by every
+/// copy of it open in this process. A build reads an image through a pool of copies (see
+/// `source::Pooled`), each with its own small cache, so without this each block was read and
+/// SHA3-checked about 3.3 times (Nine Sols: 171,524 checks of 52,489 blocks), ~6% of a build's
+/// CPU. A block that matched once is trusted when another copy reads it again; the package is
+/// not expected to change while it is being read.
+pub(crate) struct Checked {
+    /// Per block: 0 not checked yet, 1 matched as stored (plaintext) or under its own sector,
+    /// 2 matched under the other sector (see [`Outer::decode`]).
+    state: Vec<std::sync::atomic::AtomicU8>,
+}
+
+/// Open packages' [`Checked`] tables, by what identifies the bytes: the label (its path), the
+/// length, the passcode, and a hash of the header block and the block digest table.
+type CheckedKey = (String, u64, String, [u8; 32]);
+static CHECKED: std::sync::Mutex<Vec<(CheckedKey, std::sync::Weak<Checked>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+impl Checked {
+    fn shared(key: CheckedKey, blocks: u64) -> std::sync::Arc<Checked> {
+        let fresh = || {
+            std::sync::Arc::new(Checked {
+                state: (0..blocks).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+            })
+        };
+        let Ok(mut all) = CHECKED.lock() else {
+            return fresh();
+        };
+        all.retain(|(_, w)| w.strong_count() > 0);
+        if let Some(c) = all.iter().find(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade()) {
+            return c;
+        }
+        let c = fresh();
+        all.push((key, std::sync::Arc::downgrade(&c)));
+        c
+    }
+
+    fn get(&self, index: u64) -> u8 {
+        self.state
+            .get(index as usize)
+            .map_or(0, |s| s.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn set(&self, index: u64, how: u8) {
+        if let Some(s) = self.state.get(index as usize) {
+            s.store(how, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl Outer {
@@ -154,9 +207,17 @@ impl Outer {
             // The superblock is never transformed; its check is the header's game digest.
             return Ok(Some(raw));
         }
+        let checked = self.checked.get(index);
         let Some(xts) = &self.xts else {
             // A plaintext package transforms nothing: the block must be its own digest.
-            return Ok((sha3(&raw) == want).then_some(raw));
+            if checked == 1 {
+                return Ok(Some(raw));
+            }
+            let ok = sha3(&raw) == want;
+            if ok {
+                self.checked.set(index, 1);
+            }
+            return Ok(ok.then_some(raw));
         };
         // Data blocks (before the superblock) carry their own index as the sector; metadata
         // blocks set bit 47. The other sector is tried too, as `outer::open` does, so a block on
@@ -166,10 +227,17 @@ impl Outer {
         } else {
             SIGNED_SECTOR_FLAG | index
         };
-        for sector in [first, first ^ SIGNED_SECTOR_FLAG] {
+        if checked != 0 {
+            let sector = if checked == 1 { first } else { first ^ SIGNED_SECTOR_FLAG };
+            let mut pt = raw;
+            xts.decrypt(sector, &mut pt);
+            return Ok(Some(pt));
+        }
+        for (how, sector) in [(1, first), (2, first ^ SIGNED_SECTOR_FLAG)] {
             let mut pt = raw.clone();
             xts.decrypt(sector, &mut pt);
             if sha3(&pt) == want {
+                self.checked.set(index, how);
                 return Ok(Some(pt));
             }
         }
@@ -401,7 +469,7 @@ pub fn layout_descriptor(path: &Path, passcode: &str) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let (reader, _) = package_bytes(Box::new(file), len)?;
-    PkgSource::open_outer(reader, passcode).map(|(_, _, naps, _)| naps)
+    PkgSource::open_outer(reader, passcode, &format!("package {}", path.display())).map(|(_, _, naps, _)| naps)
 }
 
 /// The game files of the package at `path`, opened with `passcode` (the debug default is
@@ -462,6 +530,7 @@ impl PkgSource {
     fn open_outer(
         mut file: PkgFile,
         passcode: &str,
+        label: &str,
     ) -> Result<(Outer, OuterFile, Vec<u8>, String)> {
         let truncated = |what: &str| {
             bad(format!(
@@ -534,6 +603,15 @@ impl PkgSource {
             ))
         });
         let native = xts.is_some();
+        // P5KG: copies of the same package share which blocks already matched their digest.
+        let checked = {
+            let mut h = crate::crypto::Hasher::new();
+            h.update(&head);
+            if let Some(e) = cnt.entry(cnt::ids::IMAGE_DIGESTS) {
+                h.update(cnt.payload(e));
+            }
+            Checked::shared((label.to_string(), len, passcode.to_string(), h.finish()), count)
+        };
         let mut outer = Outer {
             file,
             cnt,
@@ -542,6 +620,7 @@ impl PkgSource {
             sb_index,
             xts,
             cache: Lru::new(OUTER_CACHE),
+            checked,
         };
 
         // The inode table is the first block the passcode has to open. A native package whose
@@ -587,7 +666,7 @@ impl PkgSource {
         passcode: &str,
         label: &str,
     ) -> Result<Self> {
-        let (outer, image, naps, content_id) = Self::open_outer(file, passcode)?;
+        let (outer, image, naps, content_id) = Self::open_outer(file, passcode, label)?;
 
         let mut me = Self {
             label: label.to_string(),
