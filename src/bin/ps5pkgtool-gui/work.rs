@@ -26,6 +26,8 @@ pub enum Msg {
     ScanDone { generation: u64, found: usize },
     Loaded(Box<Result<Loaded, (PathBuf, String)>>),
     Picked { purpose: Pick, paths: Vec<PathBuf> },
+    /// Paths from a second launch (double-clicking a .pkg while P5KG is open).
+    Open(Vec<PathBuf>),
 }
 
 #[derive(Clone, Debug)]

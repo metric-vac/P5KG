@@ -38,7 +38,7 @@ jobs:
           dir="P5KG-${TAG}-${{ matrix.name }}"
           mkdir "$dir"
           cp target/release/ps5pkgtool target/release/ps5pkgtool-gui "$dir/"
-          cp packaging/install.sh packaging/uninstall.sh packaging/ps5pkgtool.desktop packaging/ps5pkgtool.svg "$dir/"
+          cp packaging/install.sh packaging/uninstall.sh packaging/ps5pkgtool.desktop packaging/ps5pkgtool.svg packaging/ps5pkgtool-mime.xml "$dir/"
           cp README.md LICENSE THIRD_PARTY_NOTICES.md "$dir/"
           tar -czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"

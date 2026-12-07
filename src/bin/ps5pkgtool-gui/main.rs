@@ -2,7 +2,9 @@
 //! ps5pkgtool-gui — native Linux desktop app for browsing and extracting PS5 packages.
 #![allow(float_literal_f32_fallback, unknown_lints)]
 
+mod assoc;
 mod convert_ui;
+mod instance;
 mod theme;
 mod views;
 mod widgets;
@@ -94,12 +96,14 @@ pub struct App {
     pub show_folders: bool,
     pub verify_report: Option<(PathBuf, Vec<ps5pkgtool::verify::Check>)>,
     pub convert: Option<convert_ui::ConvertDialog>,
+    /// P5KG opens .pkg files on double-click (checked at start and after registering).
+    pub pkg_default: bool,
     verify_rx: Option<Receiver<(PathBuf, Vec<ps5pkgtool::verify::Check>)>>,
     frames: u64,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, args: Vec<PathBuf>, listener: Option<instance::Listener>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
         let pal = if settings.dark { theme::DARK } else { theme::LIGHT };
@@ -130,10 +134,18 @@ impl App {
             verify_report: None,
             convert: None,
             verify_rx: None,
+            pkg_default: assoc::is_default(),
             frames: 0,
         };
+        // Later launches hand their paths to this window.
+        if let Some(l) = listener {
+            let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
+            instance::serve(l, move |paths| {
+                let _ = tx.send(Msg::Open(paths));
+                ctx.request_repaint();
+            });
+        }
         // Packages passed on the command line open directly.
-        let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         app.rescan(&cc.egui_ctx);
         if !args.is_empty() {
             app.add_paths(&cc.egui_ctx, args);
@@ -295,6 +307,13 @@ impl App {
                     }
                 },
                 Msg::Picked { purpose, paths } => views::on_picked(self, ctx, purpose, paths),
+                Msg::Open(paths) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if !paths.is_empty() {
+                        self.add_paths(ctx, paths);
+                    }
+                }
             }
         }
         if let Some(rx) = &self.verify_rx {
@@ -640,6 +659,14 @@ fn event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 }
 
 fn main() -> eframe::Result {
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // A P5KG window is already open: it opens these paths instead.
+    // P5KG_NEW_WINDOW=1 opens a window of its own; so do the headless screenshot runs.
+    let solo = std::env::var_os("P5KG_NEW_WINDOW").is_some() || std::env::var_os("PS5PKGTOOL_SHOT").is_some();
+    if !solo && instance::forward(&args) {
+        return Ok(());
+    }
+    let listener = if solo { None } else { instance::listen() };
     let opts = eframe::NativeOptions {
         event_loop_builder: event_loop_hook(),
         viewport: egui::ViewportBuilder::default()
@@ -651,5 +678,5 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     let _ = Sense::hover();
-    eframe::run_native("ps5pkgtool", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("ps5pkgtool", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, args, listener)))))
 }

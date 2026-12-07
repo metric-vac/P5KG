@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- PS5 packages for P5KG. macOS installers share the .pkg extension (application/x-xar), so
+     the type is told apart by the header magic: FIH (finalized), LIH (patch), CNT (container). -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-ps5-pkg">
+    <comment>PS5 package</comment>
+    <generic-icon name="package-x-generic"/>
+    <magic priority="80">
+      <match type="string" offset="0" value="\x7fFIH"/>
+      <match type="string" offset="0" value="\x7fLIH"/>
+      <match type="string" offset="0" value="\x7fCNT"/>
+    </magic>
+    <glob pattern="*.pkg"/>
+  </mime-type>
+</mime-info>

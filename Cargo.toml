@@ -28,10 +28,14 @@ serde_json = "1.0.154"
 sha1 = "0.10"
 sha2 = "0.10"
 sha3 = "0.10"
+interprocess = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same winit as eframe 0.31; used only to pick the X11 backend (drag and drop) on Wayland desktops.
 winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland"] }
+
+[target."cfg(windows)".dependencies]
+winreg = "0.56"
 
 [profile.release]
 opt-level = 3

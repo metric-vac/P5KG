@@ -153,6 +153,7 @@ pub fn open_menu(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
         .corner_radius(CornerRadius::same(8))
         .min_size(vec2(0.0, 34.0));
     let mut pick = None;
+    let mut register = false;
     let r = egui::menu::menu_custom_button(ui, button, |ui| {
         ui.set_max_width(250.0);
         let item = |ui: &mut Ui, title: &str, sub: &str| -> bool {
@@ -184,6 +185,13 @@ pub fn open_menu(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                 ui.close_menu();
             }
         });
+        ui.separator();
+        if app.pkg_default {
+            ui.add_enabled(false, egui::Button::new(RichText::new("✔ .pkg files open in P5KG").color(p.muted)).frame(false).min_size(vec2(230.0, 26.0)));
+        } else if item(ui, "Open .pkg files with P5KG", "Make P5KG the app that opens PS5 .pkg files when you double-click them") {
+            register = true;
+            ui.close_menu();
+        }
     });
     // Dropdown chevron at the right edge of the button.
     let rr = r.response.rect;
@@ -191,6 +199,19 @@ pub fn open_menu(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     r.response.on_hover_text("Open a package, a game folder, or a game image");
     if let Some(k) = pick {
         app.pick(ctx, k, None);
+    }
+    if register {
+        match crate::assoc::register() {
+            Ok(crate::assoc::Outcome::Done) => {
+                app.pkg_default = crate::assoc::is_default();
+                app.toast("Double-clicking a PS5 .pkg file now opens it in P5KG", true);
+            }
+            Ok(crate::assoc::Outcome::ConfirmInWindows) => app.toast(
+                "P5KG is registered. Windows asks once: right-click a .pkg, Open with > Choose another app, pick P5KG and tick \"Always\"",
+                true,
+            ),
+            Err(e) => app.toast(format!("Could not set P5KG as the .pkg app: {e:#}"), false),
+        }
     }
 }
 
