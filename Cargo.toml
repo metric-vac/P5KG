@@ -43,3 +43,6 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 debug = false
+
+[build-dependencies]
+winresource = "0.1"
