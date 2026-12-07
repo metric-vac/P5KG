@@ -659,6 +659,8 @@ fn event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 }
 
 fn main() -> eframe::Result {
+    // Crash reports (the Windows GUI has no console to print a panic to).
+    ps5pkgtool::crash::install_hook("ps5pkgtool-gui");
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     // A P5KG window is already open: it opens these paths instead.
     // P5KG_NEW_WINDOW=1 opens a window of its own; so do the headless screenshot runs.

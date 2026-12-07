@@ -143,14 +143,8 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
-    // Kraken decoding converts out-of-bounds panics on corrupt data into errors; keep those quiet.
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let in_kraken = info.location().map(|l| l.file().ends_with("kraken.rs")).unwrap_or(false);
-        if !in_kraken {
-            default_hook(info);
-        }
-    }));
+    // Crash reports; Kraken's expected panics on corrupt data stay quiet.
+    ps5pkgtool::crash::install_hook("ps5pkgtool");
     let cli = Cli::parse();
     if let Some(n) = cli.threads {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(n.max(1)).build_global();

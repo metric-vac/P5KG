@@ -423,6 +423,16 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 
 pub fn spawn_scan(folders: Vec<PathBuf>, files: Vec<PathBuf>, generation: u64, tx: Sender<Msg>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
+        // A panic still ends the scan (its spinner), with a crash report.
+        let done = (tx.clone(), ctx.clone());
+        let found = ps5pkgtool::crash::catch(|| Ok(scan(folders, files, generation, &tx, &ctx))).unwrap_or(0);
+        let _ = done.0.send(Msg::ScanDone { generation, found });
+        done.1.request_repaint();
+    });
+}
+
+fn scan(folders: Vec<PathBuf>, files: Vec<PathBuf>, generation: u64, tx: &Sender<Msg>, ctx: &eframe::egui::Context) -> usize {
+    {
         let mut all = files;
         for f in &folders {
             if is_game_dir(f) {
@@ -441,15 +451,14 @@ pub fn spawn_scan(folders: Vec<PathBuf>, files: Vec<PathBuf>, generation: u64, t
                 ctx.request_repaint();
             }
         });
-        let _ = tx.send(Msg::ScanDone { generation, found: found.into_inner() });
-        ctx.request_repaint();
-    });
+        found.into_inner()
+    }
 }
 
 pub fn spawn_load(path: PathBuf, tx: Sender<Msg>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let t = Instant::now();
-        let r = (|| -> Result<Loaded> {
+        let r = ps5pkgtool::crash::catch(|| -> Result<Loaded> {
             let kind = conv::detect_source(&path)?;
             if kind != SourceKind::Package {
                 let g = Arc::new(GameSrc::new(kind, game_files(&path, kind)?));
@@ -509,7 +518,7 @@ pub fn spawn_load(path: PathBuf, tx: Sender<Msg>, ctx: eframe::egui::Context) {
                 tree,
                 load_ms: t.elapsed().as_millis(),
             })
-        })();
+        });
         let _ = tx.send(Msg::Loaded(Box::new(r.map_err(|e| (path, format!("{e:#}"))))));
         ctx.request_repaint();
     });
@@ -583,7 +592,8 @@ pub fn spawn_task(label: String, open_path: Option<PathBuf>, ctx: eframe::egui::
     let (c, s, fin) = (ctl.clone(), state.clone(), finished.clone());
     let started = Instant::now();
     std::thread::spawn(move || {
-        let r = f(&c);
+        // A panic fails the task (with a crash report) instead of leaving it running forever.
+        let r = ps5pkgtool::crash::catch(|| f(&c));
         *fin.lock().unwrap() = Some(started.elapsed().as_secs_f64());
         *s.lock().unwrap() = match r {
             Ok(m) => TaskState::Done(m),
