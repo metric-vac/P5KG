@@ -104,16 +104,59 @@ fn write_report(app: &str, info: &std::panic::PanicHookInfo<'_>) -> Option<PathB
     Some(path)
 }
 
-/// Writes the home folder as `~` (and the user name nowhere else it would show in paths).
+/// Writes the home folder as `~`, in every form it shows up in: as is, with `/` separators, and
+/// on Windows its 8.3 short form too (`C:\Users\JOHNSM~1`), which still carries the user name.
 fn scrub_home(text: &str) -> String {
     let Some(home) = dirs::home_dir() else { return text.to_string() };
+    #[cfg(windows)]
+    let short = short_path(&home);
+    #[cfg(not(windows))]
+    let short = None;
+    let forms: Vec<String> = std::iter::once(home.display().to_string()).chain(short).collect();
     let mut out = text.to_string();
-    for form in [home.display().to_string(), home.display().to_string().replace('\\', "/")] {
+    for form in forms.iter().flat_map(|f| [f.clone(), f.replace('\\', "/")]) {
         if form.len() > 1 {
-            out = out.replace(&form, "~");
+            out = replace_path(&out, &form, "~");
         }
     }
     out
+}
+
+/// `text` with `from` replaced by `to`: ignoring ASCII case on Windows, where paths do.
+fn replace_path(text: &str, from: &str, to: &str) -> String {
+    if !cfg!(windows) {
+        return text.replace(from, to);
+    }
+    // ASCII lowercasing keeps every byte where it was, so positions carry over.
+    let (hay, needle) = (text.to_ascii_lowercase(), from.to_ascii_lowercase());
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(i) = hay[at..].find(&needle) {
+        out.push_str(&text[at..at + i]);
+        out.push_str(to);
+        at += i + needle.len();
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// The 8.3 short form of `p`, when the volume keeps one and it differs.
+#[cfg(windows)]
+fn short_path(p: &Path) -> Option<String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+    }
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated; `buf` holds `buf.len()` u16s.
+    let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let short = std::ffi::OsString::from_wide(&buf[..n]).to_string_lossy().into_owned();
+    (short != p.display().to_string()).then_some(short)
 }
 
 /// Keeps the newest [`KEEP`] reports.
@@ -148,5 +191,25 @@ mod tests {
         let Some(home) = dirs::home_dir() else { return };
         let s = super::scrub_home(&format!("open {}/Games/x.pkg", home.display()));
         assert_eq!(s, "open ~/Games/x.pkg");
+    }
+
+    /// The short form a Windows path can take is written as `~` too.
+    #[cfg(windows)]
+    #[test]
+    fn short_home_is_scrubbed() {
+        let Some(home) = dirs::home_dir() else { return };
+        let Some(short) = super::short_path(&home) else { return };
+        let s = super::scrub_home(&format!(r"open {short}\AppData\Local\Temp\x.pkg"));
+        assert_eq!(s, r"open ~\AppData\Local\Temp\x.pkg");
+    }
+
+    #[test]
+    fn path_replacement_follows_the_platform_case_rules() {
+        let s = super::replace_path(r"a C:\Users\Ann\x and c:\users\ann\y", r"C:\Users\Ann", "~");
+        if cfg!(windows) {
+            assert_eq!(s, r"a ~\x and ~\y");
+        } else {
+            assert_eq!(s, r"a ~\x and c:\users\ann\y");
+        }
     }
 }
