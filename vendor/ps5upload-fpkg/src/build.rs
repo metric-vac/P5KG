@@ -747,7 +747,18 @@ fn build_mode(
     let planned = estimate_size(&plan)?;
     if let Some(free) = free_bytes(&request.output_dir) {
         if let Some(message) = shortfall(free, planned + planned / 100) {
-            return format_err(format!("{}: {message}", request.output_dir.display()));
+            // P5KG: `planned` is the game's uncompressed size. A compressed package is usually a
+            // fraction of it (Nine Sols: 27 GiB of game, a 3.4 GiB package), so refusing here
+            // turned away builds that fit. A stored package is that large, so it still refuses;
+            // a compressed one goes ahead with a note, and if the drive does fill, the write
+            // error says so and the unfinished file is removed.
+            if !request.kraken || request.level == crate::kraken::Level::Stored {
+                return format_err(format!("{}: {message}", request.output_dir.display()));
+            }
+            progress(&format!(
+                "note: {message} if nothing compresses; the package is usually much smaller, \
+                 and if the drive fills the build stops and removes its unfinished file"
+            ));
         }
     }
     let stem = request
@@ -869,7 +880,14 @@ fn build_mode(
                 _ => None,
             });
             let streamed =
-                stream::write_package(&mut file, &stream_request, &mut read_range, &mut p, cancel)?;
+                stream::write_package(&mut file, &stream_request, &mut read_range, &mut p, cancel)
+                    // P5KG: a full drive in words (other errors as they were).
+                    .map_err(|e| match e {
+                        crate::Error::Io(io) if crate::finish::is_full(&io) => {
+                            crate::Error::Format(crate::finish::write_error(&partial, &io))
+                        }
+                        other => other,
+                    })?;
             notes.extend(found.into_inner());
             (streamed.size, streamed.layout_index)
         }

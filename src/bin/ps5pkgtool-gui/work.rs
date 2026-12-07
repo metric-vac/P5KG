@@ -643,6 +643,8 @@ pub fn extract_game(g: &GameSrc, selection: Option<&str>, out: &Path, ctl: &Ctl)
         }
     };
     let total: u64 = jobs.iter().map(|(i, _)| g.files[*i].len).sum();
+    let reclaimed: u64 = jobs.iter().map(|(_, d)| ps5pkgtool::util::existing_len(d)).sum();
+    ps5pkgtool::util::ensure_space(out, total, reclaimed)?;
     ctl.total.store(total, Ordering::Relaxed);
     jobs.par_iter().try_for_each_init(
         || vec![0u8; 4 << 20],

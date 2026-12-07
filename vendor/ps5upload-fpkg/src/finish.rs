@@ -94,6 +94,14 @@ fn in_docker() -> bool {
 /// What a build says when it can't make its output `path` (or the folder for it): the exact
 /// path, and, for a read-only drive or a folder the engine may not write, what to change. Any
 /// other failure keeps its own text after the path.
+/// P5KG: the drive is full (ENOSPC is 28 on Linux and macOS; ERROR_DISK_FULL 112 and
+/// ERROR_HANDLE_DISK_FULL 39 on Windows).
+pub fn is_full(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::StorageFull
+        || (cfg!(unix) && e.raw_os_error() == Some(28))
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(112 | 39)))
+}
+
 pub fn write_error(path: &Path, e: &io::Error) -> String {
     write_error_in(path, e, in_docker())
 }
@@ -103,6 +111,12 @@ fn write_error_in(path: &Path, e: &io::Error, docker: bool) -> String {
     let read_only = e.kind() == io::ErrorKind::ReadOnlyFilesystem
         || (cfg!(unix) && e.raw_os_error() == Some(30));
     let denied = e.kind() == io::ErrorKind::PermissionDenied;
+    if is_full(e) {
+        return format!(
+            "{}: the drive is full. Free up some space or choose another output folder ({e})",
+            path.display()
+        );
+    }
     if !read_only && !denied {
         return format!("{}: {e}", path.display());
     }

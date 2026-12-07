@@ -145,6 +145,11 @@ pub fn extract_files(dec: &Decoded, jobs: &[ExtractJob], progress: bool, ctl: Op
             bail!("Inner PFS file '{}' lies outside the reconstructed mount.", e.path);
         }
     }
+    if let Some(first) = jobs.first() {
+        let needed: u64 = jobs.iter().map(|j| j.entry.size as u64).sum();
+        let reclaimed: u64 = jobs.iter().map(|j| crate::util::existing_len(&j.dest)).sum();
+        crate::util::ensure_space(&first.dest, needed, reclaimed)?;
+    }
     // Create every output file up front (sized, sparse) so block workers only need positional writes.
     jobs.par_iter().try_for_each(|j| -> Result<()> {
         if let Some(p) = j.dest.parent() {
@@ -238,6 +243,7 @@ pub fn extract_files(dec: &Decoded, jobs: &[ExtractJob], progress: bool, ctl: Op
 pub fn write_mount(dec: &Decoded, out: &Path, progress: bool, ctl: Option<&Ctl>) -> Result<u64> {
     let blocks = dec.blocks();
     let len = dec.mount_len;
+    crate::util::ensure_space(out, len as u64, crate::util::existing_len(out))?;
     if let Some(p) = out.parent() {
         fs::create_dir_all(p)?;
     }
@@ -300,6 +306,7 @@ pub fn decrypt_inner(outer: &OuterPfs, out: Option<&Path>, progress: bool, ctl: 
     let nblocks = len / BLOCK;
     let file = match out {
         Some(p) => {
+            crate::util::ensure_space(p, len, crate::util::existing_len(p))?;
             if let Some(d) = p.parent() {
                 fs::create_dir_all(d)?;
             }

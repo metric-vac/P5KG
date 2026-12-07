@@ -108,6 +108,12 @@ pub fn convert(src: &Path, out: &Path, target: Target, opts: &PkgOptions, src_pa
         bail!("The source contains no files.");
     }
     let volume = volume_name(src);
+    if target != Target::Fpkg {
+        // The image holds every file plus its file system: allow a cluster of slack per file.
+        let data: u64 = files.iter().map(|f| f.len).sum();
+        let slack = files.len() as u64 * (64 << 10);
+        crate::util::ensure_space(out, data + slack, crate::util::existing_len(out))?;
+    }
     match target {
         Target::Fpkg => {
             let r = build_fpkg(&files, out, opts, ctl)?;
