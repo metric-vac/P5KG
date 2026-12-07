@@ -423,6 +423,7 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 
 pub fn spawn_scan(folders: Vec<PathBuf>, files: Vec<PathBuf>, generation: u64, tx: Sender<Msg>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
+        ps5pkgtool::util::background_thread();
         // A panic still ends the scan (its spinner), with a crash report.
         let done = (tx.clone(), ctx.clone());
         let found = ps5pkgtool::crash::catch(|| Ok(scan(folders, files, generation, &tx, &ctx))).unwrap_or(0);
@@ -457,6 +458,7 @@ fn scan(folders: Vec<PathBuf>, files: Vec<PathBuf>, generation: u64, tx: &Sender
 
 pub fn spawn_load(path: PathBuf, tx: Sender<Msg>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
+        ps5pkgtool::util::background_thread();
         let t = Instant::now();
         let r = ps5pkgtool::crash::catch(|| -> Result<Loaded> {
             let kind = conv::detect_source(&path)?;
@@ -592,6 +594,8 @@ pub fn spawn_task(label: String, open_path: Option<PathBuf>, ctx: eframe::egui::
     let (c, s, fin) = (ctl.clone(), state.clone(), finished.clone());
     let started = Instant::now();
     std::thread::spawn(move || {
+        // Below normal priority, as are the threads the job starts (see `background_thread`).
+        ps5pkgtool::util::background_thread();
         // A panic fails the task (with a crash report) instead of leaving it running forever.
         let r = ps5pkgtool::crash::catch(|| f(&c));
         *fin.lock().unwrap() = Some(started.elapsed().as_secs_f64());

@@ -2858,6 +2858,7 @@ dependencies = [
  "hmac 0.12.1",
  "image",
  "interprocess",
+ "libc",
  "memmap2",
  "num-bigint 0.4.8",
  "ps5upload-fpkg",

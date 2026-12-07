@@ -130,6 +130,56 @@ pub fn existing_len(p: &std::path::Path) -> u64 {
     std::fs::metadata(p).ok().filter(|m| m.is_file()).map_or(0, |m| m.len())
 }
 
+
+/// The niceness builds run at on Linux: below the desktop, above idle work.
+#[cfg(target_os = "linux")]
+const BUILD_NICE: libc::c_int = 10;
+
+/// Runs this thread, and on Linux every thread it starts later, below normal priority: builds
+/// and extraction use every core, and the desktop stays responsive while they do. Nothing is
+/// lost when the PC is otherwise idle. On Windows threads do not inherit a priority, so there
+/// [`background_process`] lowers the whole process instead and this does nothing.
+pub fn background_thread() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain syscalls on the calling thread (Linux keeps a niceness per thread).
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, BUILD_NICE);
+    }
+}
+
+/// Lowers this process's priority for its builds. `keep_this_thread`: the calling thread (the
+/// GUI's window thread) keeps normal priority, so the window stays as responsive as before.
+/// Linux: without it, the calling thread is lowered and every thread started later inherits that;
+/// with it, nothing changes here and the GUI lowers its worker threads with [`background_thread`].
+/// Windows: the process gets the below-normal class, and the calling thread, if kept, the highest
+/// priority within it, which is where a normal app's threads run.
+pub fn background_process(keep_this_thread: bool) {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetPriorityClass(process: *mut core::ffi::c_void, class: u32) -> i32;
+            fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+        }
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        // SAFETY: pseudo-handles of the current process and thread; failures are harmless.
+        unsafe {
+            SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+            if keep_this_thread {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if !keep_this_thread {
+        background_thread();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A full drive is named as one in the vendored pipeline's write errors (/dev/full answers

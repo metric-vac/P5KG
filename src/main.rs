@@ -145,6 +145,8 @@ enum Cmd {
 fn main() -> ExitCode {
     // Crash reports; Kraken's expected panics on corrupt data stay quiet.
     ps5pkgtool::crash::install_hook("ps5pkgtool");
+    // Builds use every core; below normal priority, the desktop stays responsive meanwhile.
+    ps5pkgtool::util::background_process(false);
     let cli = Cli::parse();
     if let Some(n) = cli.threads {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(n.max(1)).build_global();
