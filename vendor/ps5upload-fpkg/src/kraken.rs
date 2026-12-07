@@ -328,12 +328,25 @@ impl Level {
     }
 }
 
+/// P5KG: a hint to load `v`'s cache line; it changes no result.
+#[inline(always)]
+fn prefetch<T>(v: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch only hints the cache, and `v` is a valid reference.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(v as *const T as *const i8);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = v;
+}
+
 #[inline(always)]
 fn read_u32(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
 }
 
 /// How many bytes at `buf[i..limit]` repeat those at `buf[c..]` (`c < i`).
+#[inline(always)]
 fn match_len(buf: &[u8], c: usize, i: usize, limit: usize) -> usize {
     let mut l = 0;
     while i + l + 8 <= limit {
@@ -406,8 +419,9 @@ impl Matcher {
         }
     }
 
+    #[inline(always)]
     fn hash(buf: &[u8], i: usize) -> usize {
-        let v = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+        let v = read_u32(buf, i);
         (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
     }
 
@@ -426,6 +440,10 @@ impl Matcher {
         let mut best = (0usize, 0usize);
         if i + 4 > limit {
             return best;
+        }
+        // P5KG: the lazy parse asks about `i + 1` next; start loading its chain head now.
+        if i + 5 <= limit {
+            prefetch(&self.head[Self::hash(buf, i + 1)]);
         }
         let mut cand = self.head[Self::hash(buf, i)];
         let mut depth = 0;
@@ -510,7 +528,9 @@ fn choose(
 ) -> (isize, usize, usize) {
     let mut best = (0isize, 0usize, 0usize);
     for &d in recent {
-        if d <= i {
+        // P5KG: a match shorter than 2 is never taken; two unequal leading bytes rule it out
+        // before it is measured.
+        if d <= i && i + 2 <= limit && buf[i - d..i - d + 2] == buf[i..i + 2] {
             let l = match_len(buf, i - d, i, limit);
             if l >= 2 {
                 let g = gain(l, d, true);

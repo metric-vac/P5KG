@@ -315,7 +315,7 @@ pub fn compress(
     let hashers = if order.is_empty() {
         0
     } else if crate::sha3x4::available() {
-        (threads / 8).clamp(1, 4)
+        (threads / 6).clamp(1, 4)
     } else {
         (threads / 4).clamp(1, 8)
     };

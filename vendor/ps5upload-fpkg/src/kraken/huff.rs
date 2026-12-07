@@ -35,17 +35,25 @@ struct LsbWriter {
 }
 
 impl LsbWriter {
+    /// P5KG: bits leave four bytes at a time (codes are at most 11 bits, so the accumulator
+    /// never holds more than 42); the bytes are the ones a byte-at-a-time writer gives.
+    #[inline(always)]
     fn put(&mut self, v: u32, bits: u32) {
         self.acc |= u64::from(v) << self.n;
         self.n += bits;
+        if self.n >= 32 {
+            self.bytes.extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.acc >>= 32;
+            self.n -= 32;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
         while self.n >= 8 {
             self.bytes.push(self.acc as u8);
             self.acc >>= 8;
             self.n -= 8;
         }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
         if self.n > 0 {
             self.bytes.push(self.acc as u8);
         }
@@ -188,10 +196,18 @@ pub(super) fn encode(data: &[u8]) -> Option<Vec<u8>> {
         .filter_map(|fb| table(&lens, fb))
         .min_by_key(Vec::len)?;
     let codes = canonical(&lens);
+    // P5KG: symbols go to the three streams in turn, a triple at a time.
     let mut s: [LsbWriter; 3] = Default::default();
-    for (i, &b) in data.iter().enumerate() {
+    let mut triples = data.chunks_exact(3);
+    for t in &mut triples {
+        for (k, &b) in t.iter().enumerate() {
+            let (c, l) = codes[b as usize];
+            s[k].put(c, l);
+        }
+    }
+    for (k, &b) in triples.remainder().iter().enumerate() {
         let (c, l) = codes[b as usize];
-        s[i % 3].put(c, l);
+        s[k].put(c, l);
     }
     let [a, b, c] = s.map(LsbWriter::finish);
     if a.len() > 0xFFFF {
