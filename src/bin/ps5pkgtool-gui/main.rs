@@ -680,5 +680,40 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     let _ = Sense::hover();
-    eframe::run_native("ps5pkgtool", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, args, listener)))))
+    // The Windows GUI has no console, so a window that cannot open, or a crash on the window's
+    // thread, would otherwise end P5KG without a word: say why in a dialog.
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native("ps5pkgtool", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, args, listener)))))
+    }));
+    match run {
+        Ok(Err(e)) => {
+            failure_dialog("P5KG could not start", &format!("P5KG could not open its window: {e}\n\n{NO_OPENGL_HELP}"));
+            Err(e)
+        }
+        Ok(ok) => ok,
+        Err(panic) => {
+            let report = ps5pkgtool::crash::last_report().map(|p| format!("\n\nA crash report was saved to {}. Please attach it to an issue at https://github.com/metric-vac/P5KG/issues", p.display())).unwrap_or_default();
+            failure_dialog("P5KG stopped", &format!("P5KG stopped because of an internal error.{report}"));
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
+/// Why a window usually cannot open, and what to do about it.
+#[cfg(windows)]
+const NO_OPENGL_HELP: &str = "P5KG draws its window with OpenGL 2.0 or newer. Windows only offers an older version in a virtual \
+machine, over Remote Desktop, or without a proper graphics driver.\n\n\
+- Install or update the graphics driver from your GPU maker (NVIDIA, AMD or Intel).\n\
+- In a virtual machine: put opengl32.dll and libgallium_wgl.dll from Mesa for Windows \
+(github.com/pal1000/mesa-dist-win, the x64 folder) next to ps5pkgtool-gui.exe.\n\n\
+The command-line tool, ps5pkgtool.exe, works without a window.";
+#[cfg(not(windows))]
+const NO_OPENGL_HELP: &str = "P5KG draws its window with OpenGL 2.0 or newer (through your graphics driver's EGL or GLX).\n\n\
+- Install your distribution's Mesa OpenGL/EGL packages, or your GPU maker's driver.\n\
+- Over SSH or without a desktop, use the command-line tool, ps5pkgtool, instead.";
+
+/// Shows `text` in a native message box (Windows) or through zenity (Linux), and on stderr.
+fn failure_dialog(title: &str, text: &str) {
+    eprintln!("{title}: {text}");
+    let _ = rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(title).set_description(text).set_buttons(rfd::MessageButtons::Ok).show();
 }
