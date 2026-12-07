@@ -117,7 +117,14 @@ impl Lru {
 /// The outer PFS, read a block at a time and checked against the container's digests.
 struct Outer {
     file: PkgFile,
+    /// P5KG: the container's body is dropped once the package is open ([`Outer::release_body`]):
+    /// most of it is PlayGo and other metadata the reads never touch (58 MiB of Nine Sols's), and
+    /// a build opens up to seven copies of a package. Only the entry table stays.
     cnt: Cnt,
+    /// Where the container starts in the package, for the entries read later from the file.
+    cnt_offset: u64,
+    /// The block digest table (`imagedigs`), kept from the container's body.
+    digests: Vec<u8>,
     pfs_offset: u64,
     count: u64,
     sb_index: u64,
@@ -180,11 +187,29 @@ impl Checked {
 }
 
 impl Outer {
+    /// P5KG: drops the container's body, once nothing more is decrypted or restored from it;
+    /// [`Outer::entry_bytes`] reads entries from the file after this.
+    fn release_body(&mut self) {
+        self.cnt.bytes = Vec::new();
+    }
+
+    /// Bytes `start..end` of container entry `e`'s payload, read from the package (the same bytes
+    /// [`Cnt::payload`] held: the container was read from `cnt_offset`).
+    fn entry_bytes(&mut self, e: &cnt::Entry, start: u64, end: u64) -> Result<Vec<u8>> {
+        if start > end || end > u64::from(e.size) {
+            return Err(bad("a read runs past the end of a container entry"));
+        }
+        let at = self
+            .cnt_offset
+            .checked_add(u64::from(e.offset) + start)
+            .ok_or_else(|| bad("a container entry's offset overflows"))?;
+        self.file.read_at(at, (end - start) as usize)
+    }
+
     /// The digest `imagedigs` records for block `index`, in natural byte order.
     fn digest(&self, index: u64) -> Option<[u8; 32]> {
-        let e = self.cnt.entry(cnt::ids::IMAGE_DIGESTS)?;
         let at = usize::try_from(index).ok()?.checked_mul(32)?;
-        let mut d: [u8; 32] = self.cnt.payload(e).get(at..at + 32)?.try_into().ok()?;
+        let mut d: [u8; 32] = self.digests.get(at..at + 32)?.try_into().ok()?;
         d.reverse();
         Some(d)
     }
@@ -612,9 +637,15 @@ impl PkgSource {
             }
             Checked::shared((label.to_string(), len, passcode.to_string(), h.finish()), count)
         };
+        let digests = cnt
+            .entry(cnt::ids::IMAGE_DIGESTS)
+            .map(|e| cnt.payload(e).to_vec())
+            .unwrap_or_default();
         let mut outer = Outer {
             file,
             cnt,
+            cnt_offset: fih.cnt_offset,
+            digests,
             pfs_offset: fih.pfs_offset,
             count,
             sb_index,
@@ -686,6 +717,7 @@ impl PkgSource {
         let (meta_base, meta, fidx) = me.read_layout(&naps, carried.is_some())?;
         me.walk_metadata(meta_base, &meta, &fidx, carried.as_ref())?;
         me.restore_container_files(passcode);
+        me.outer.release_body();
         Ok(me)
     }
 
@@ -1204,12 +1236,12 @@ impl PkgSource {
         }
         match self.locations[i] {
             Location::Container(id) => {
-                let e = self
+                let e = *self
                     .outer
                     .cnt
                     .entry(id)
                     .ok_or_else(|| bad("a container entry went missing"))?;
-                Ok(self.outer.cnt.payload(e)[start as usize..end as usize].to_vec())
+                self.outer.entry_bytes(&e, start, end)
             }
             // `size` is the plaintext's length, so the range is inside it.
             Location::Held(h) => self
