@@ -14,7 +14,7 @@ fn panic_writes_a_report() {
     assert!(err.contains("internal error (test panic 42)") && err.contains(&report.display().to_string()), "{err}");
 
     let text = std::fs::read_to_string(&report).unwrap();
-    for want in ["P5KG crash report", "app:       crash-test", "message:   test panic 42", "tests/crash.rs", "backtrace:"] {
+    for want in ["P5KG crash report", "app:       crash-test", "message:   test panic 42", "crash.rs:", "backtrace:"] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
     let _ = std::fs::remove_dir_all(&dir);
