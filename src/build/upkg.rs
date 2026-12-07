@@ -138,8 +138,9 @@ pub fn build(src: &Path, out: &Path, opts: &PkgOptions, src_passcode: Option<&st
     req.image_mode = if opts.encrypt_outer { ps5upload_fpkg::ImageMode::Native } else { ps5upload_fpkg::ImageMode::PlaintextNoAuth };
     req.seed = opts.seed;
     // Development aid: a build stamps the clock into the image's timestamps, so two builds never
-    // match. P5KG_TEST_FIXED_TIME pins it, for byte-for-byte comparisons (CLAUDE.md, "FPKG
-    // pipeline parity").
+    // match. Set P5KG_TEST_FIXED_TIME=1 to pin it, then build the same source with two versions
+    // of P5KG and compare the packages with `cmp`: a change that should not alter the output must
+    // give identical files.
     if std::env::var_os("P5KG_TEST_FIXED_TIME").is_some() {
         req.time = Some((1_700_000_000, 0));
     }
